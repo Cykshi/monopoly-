@@ -1162,7 +1162,17 @@ function publicPlayers(room) {
 }
 
 // Snapshot of everything a client needs to render the room on first join.
-function serializeRoomState(room) {
+// `viewerPlayerId` scopes private per-player prompts (such as pendingAction) so
+// room-wide broadcasts and other players' syncs NEVER leak another player's
+// pending card/purchase decision.
+function serializeRoomState(room, viewerPlayerId = null) {
+  const scopedPendingAction = (
+    room.pendingAction &&
+    viewerPlayerId !== null &&
+    viewerPlayerId !== undefined &&
+    room.pendingAction.playerId === viewerPlayerId
+  ) ? room.pendingAction : null;
+
   return {
     roomId: room.roomId,
     hostId: room.hostId,
@@ -1197,7 +1207,7 @@ function serializeRoomState(room) {
     kickVotes: serializeKickVotes(room),
     pot: room.pot ?? 0,
     restHousePot: room.pot ?? 0,
-    pendingAction: room.pendingAction || null
+    pendingAction: scopedPendingAction
   };
 }
 
@@ -1250,7 +1260,11 @@ function serializePlayerState(room, player) {
     hasExtraTurn: room.hasExtraTurn === true,
     pot: room.pot ?? 0,
     restHousePot: room.pot ?? 0,
-    pendingAction: room.pendingAction || null,
+    // Only expose a pending decision prompt to the player who owns it — never
+    // leak another player's pending card/purchase decision on refresh/rejoin.
+    pendingAction: (room.pendingAction && room.pendingAction.playerId === player.id)
+      ? room.pendingAction
+      : null,
     isGameStarted: room.isGameStarted === true,
     isGameOver: room.isGameOver === true,
     winnerId: room.winnerId ?? null,
@@ -1586,7 +1600,7 @@ io.on('connection', (socket) => {
       socket.emit('room:error', { ok: false, error: 'You are not in a room.' });
       return;
     }
-    socket.emit('game:sync', serializeRoomState(room));
+    socket.emit('game:sync', serializeRoomState(room, actingPlayerId()));
   });
 
   // ---------- IDENTITY: player:identify HANDSHAKE ----------
@@ -2749,13 +2763,31 @@ io.on('connection', (socket) => {
 
     console.log(`🎴 Room ${roomId}: Player ${player.id} drew ${outcome.kind} card (${outcome.card.id}) roll=${outcome.roll} pos=${outcome.position} money=${outcome.money}`);
 
-    // Send PRIVATE card details to the drawing player ONLY (via targeted event & ack)
-    socket.emit('card:details', outcome);
-    if (typeof ack === 'function') ack(outcome);
+    const privateOutcome = {
+      ...outcome,
+      actionId: data.actionId,
+    };
 
-    // Broadcast PUBLIC game-state changes to other players (no card title/description)
+    // Send PRIVATE card details to the drawing player ONLY (via targeted event & ack)
+    socket.emit('card:details', privateOutcome);
+    if (typeof ack === 'function') ack(privateOutcome);
+
+    // Strip private purchase/decision prompts from public broadcasts: other
+    // players only receive public state changes (position, money, and public
+    // settlements like rent/tax/club/rest_house), NEVER private card details or
+    // buy/claim/pass prompts.
+    const publicLandingEffect = (
+      outcome.landingEffect &&
+      (outcome.landingEffect.type === 'rent' ||
+        outcome.landingEffect.type === 'tax' ||
+        outcome.landingEffect.type === 'club' ||
+        outcome.landingEffect.type === 'rest_house')
+    ) ? outcome.landingEffect : null;
+
+    // Broadcast PUBLIC game-state changes to other players (no card title/description/roll/decision prompt)
     const publicOutcome = {
       ok: outcome.ok,
+      actionId: data.actionId,
       playerId: outcome.playerId,
       kind: outcome.kind,
       position: outcome.position,
@@ -2767,10 +2799,9 @@ io.on('connection', (socket) => {
       jailTurns: outcome.jailTurns,
       grantJailCard: outcome.grantJailCard,
       jailCards: outcome.jailCards,
-      landingEffect: outcome.landingEffect,
+      landingEffect: publicLandingEffect,
       swap: outcome.swap,
-      // Deliberately OMIT: card.title, card.description, roll
-      // Other players see position/money changes but not the private card details
+      // Deliberately OMIT: card (title, description, etc.), roll, and private unowned_property prompts
     };
     socket.to(roomId).emit('card:drawn', publicOutcome);
   }));
@@ -4494,8 +4525,8 @@ io.on('connection', (socket) => {
     // transient state); the live auction object is saved on start/end.
     persistRoom(room);
     console.log(`🔨 Room ${roomId}: Auction started for Tile ${data.auction.tileId}`);
-    socket.to(roomId).emit('auction:start', data);
-    if (typeof ack === 'function') ack({ ok: true });
+    socket.to(roomId).emit('auction:start', { ...data, auction: room.activeAuction });
+    if (typeof ack === 'function') ack({ ok: true, auction: room.activeAuction });
   }));
 
   // A bid is legal only if: an auction is live, the bidder is a real player who

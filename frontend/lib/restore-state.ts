@@ -56,6 +56,13 @@ export interface RestoredRoomSettings {
   enableMovementCards?: boolean;
 }
 
+export interface RestoredPendingAction {
+  type: string;
+  playerId: number;
+  tileId: number;
+  price?: number | null;
+}
+
 // Shape of the `playerState` object the server attaches on a successful rejoin
 // (see serializePlayerState() in backend/server.js).
 export interface PlayerRestoreState {
@@ -80,6 +87,8 @@ export interface PlayerRestoreState {
   settings?: RestoredRoomSettings;
   consecutiveDoubles?: number;
   hasExtraTurn?: boolean;
+  // Only populated for the player who owns the pending decision; null for all others.
+  pendingAction?: RestoredPendingAction | null;
   // Whether the server considers the game started. Durable server fact, used to
   // lock name/colour editing; absent on older payloads, hence optional.
   isGameStarted?: boolean;
@@ -115,6 +124,7 @@ export interface ComputedRestoredState<
   settings: RestoredRoomSettings | null;
   consecutiveDoubles: number;
   hasExtraTurn: boolean;
+  pendingAction: RestoredPendingAction | null;
   isGameStarted: boolean;
   isGameOver: boolean;
   maxPlayers: number | null;
@@ -153,6 +163,14 @@ export function computeRestoredState<
     settings: p.settings ?? null,
     consecutiveDoubles: typeof p.consecutiveDoubles === "number" ? p.consecutiveDoubles : 0,
     hasExtraTurn: Boolean(p.hasExtraTurn),
+    // Strictly scope pendingAction to the reconnecting player's own seat —
+    // another player's pending buy/auction decision is NEVER adopted.
+    pendingAction:
+      p.pendingAction &&
+      typeof p.me?.id === "number" &&
+      p.pendingAction.playerId === p.me.id
+        ? p.pendingAction
+        : null,
     // Authoritative flag from server payload. If not explicitly true, default to false
     // so an in-lobby refresh does not prematurely start the game or lock settings.
     isGameStarted: Boolean(p.isGameStarted),

@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { io, Socket } from "socket.io-client";
@@ -6,6 +6,13 @@ import Flag from "react-world-flags";
 import DiceScene from "@/app/dice";
 import { computeRestoredState, type PlayerRestoreState, type RestoredRoomSettings } from "@/lib/restore-state";
 import { computeIsMyTurn, computeTurnControls } from "@/lib/turn-state";
+import {
+  computePropertyModalPermissions,
+  resolveCardEventForClient,
+  shouldRunLocalLanding,
+  type CardEventPayload,
+  type PrivateCardModalState,
+} from "@/lib/card-privacy";
 
 interface Tile {
   id: number;
@@ -74,54 +81,7 @@ interface PlayersSwappedEvent {
   targetPosition: number;
 }
 
-interface CardDrawnEvent {
-  ok: boolean;
-  playerId: number;
-  kind: "treasure" | "surprise";
-  roll: number;
-  card: {
-    id: string;
-    title: string;
-    description: string;
-    money: number;
-    grantSkillCard: boolean;
-    grantJailCard?: boolean;
-    movementType: string;
-  };
-  fromPosition: number;
-  position: number;
-  money: number;
-  cardMoneyDelta: number;
-  passedGo: boolean;
-  salary: number;
-  grantSkillCard: boolean;
-  grantJailCard?: boolean;
-  jailCards?: number;
-  swap?: {
-    targetId: number;
-    targetName?: string;
-    targetPosition: number;
-    targetOldPosition: number;
-  } | null;
-  inJail?: boolean;
-  jailTurns?: number;
-  landingEffect?: {
-    type: string;
-    tileId?: number;
-    amount?: number;
-    paid?: number;
-    price?: number | null;
-    canBuy?: boolean;
-    ownerId?: number;
-    fee?: number;
-    payout?: number;
-    isBankrupt?: boolean;
-    isMortgaged?: boolean;
-    ownerInJail?: boolean;
-  } | null;
-  code?: string;
-  error?: string;
-}
+type CardDrawnEvent = CardEventPayload;
 
 interface PropertyBoughtEvent {
   tileId: number;
@@ -615,7 +575,10 @@ export default function GameBoard() {
   const connectCycleRef = useRef(0);
   // Handshake key deduplication ref so a reconnect cannot apply playerState twice.
   const lastRestoredHandshakeKeyRef = useRef<string | null>(null);
-  const applyServerCardOutcomeRef = useRef<(data: CardDrawnEvent, broadcast?: boolean) => void>(() => {});
+  const applyServerCardOutcomeRef = useRef<(data: CardDrawnEvent, source: "card:details" | "card:drawn") => void>(() => {});
+  // Deduplicates card outcomes so the drawing player never processes both the
+  // card:draw ack and the targeted card:details event for the same actionId.
+  const processedCardActionsRef = useRef<Set<string>>(new Set());
 
   const [isConnected, setIsConnected] = useState(false);
   // Mirror of isConnected that the periodic sync interval can read without being
@@ -702,6 +665,10 @@ export default function GameBoard() {
   const [selectedCardValue, setSelectedCardValue] = useState<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeModal, setActiveModal] = useState<Tile | null>(null);
+  // Private card details shown ONLY to the drawing player (populated strictly
+  // from server-targeted `card:details` for `myPlayerId`, never from `card:drawn`).
+  const [privateCardModal, setPrivateCardModal] = useState<PrivateCardModalState | null>(null);
+  const [showPrivateCardPopup, setShowPrivateCardPopup] = useState(false);
   const [specialModal, setSpecialModal] = useState<"treasure" | "surprise" | "tax" | "resthouse" | null>(null);
   const [propertyHouses, setPropertyHouses] = useState<Record<number, number>>(INITIAL_HOUSES);
   const [propertyOwnership, setPropertyOwnership] = useState<Record<number, number>>(PROPERTY_OWNERSHIP);
@@ -930,8 +897,12 @@ export default function GameBoard() {
   }, [players]);
 
   // Mirror of myPlayerId for socket handlers mounted once: lets them tell the
-  // local player's own roll apart from a peer's without re-subscribing.
+  // local player's own roll/card apart from a peer's without re-subscribing.
   const myPlayerIdRef = useRef<number | null>(null);
+  const updateMyPlayerId = useCallback((id: number | null) => {
+    myPlayerIdRef.current = id;
+    setMyPlayerId(id);
+  }, []);
   useEffect(() => {
     myPlayerIdRef.current = myPlayerId;
   }, [myPlayerId]);
@@ -952,28 +923,28 @@ export default function GameBoard() {
     propertyOwnershipRef.current = propertyOwnership;
   }, [propertyOwnership]);
 
-  // Mirrors of the property modal + auction setting for the (mount-once) Escape
-  // keydown listener, so it can tell whether the current modal is one the player
-  // is FORBIDDEN to dismiss without choosing Buy/Auction.
-  const activeModalRef = useRef(activeModal);
+  // Authoritative permissions for the currently open property modal.
+  // In multiplayer, Buy / Pass & Auction / mandatory-decision locks apply ONLY
+  // to the acting player whose turn it is AND who is actually standing on the
+  // unowned tile — never to spectators or other players.
+  const actingModalPlayer = roomId ? myPlayer : currentPlayer;
+  const activeModalPermissions = computePropertyModalPermissions({
+    tileId: activeModal ? activeModal.id : null,
+    isOwnable: activeModal ? OWNABLE_TYPES.has(activeModal.type) : false,
+    tilePrice: activeModal ? parsePrice(activeModal.price) : null,
+    tileOwnerId: activeModal ? propertyOwnership[activeModal.id] : undefined,
+    roomId,
+    myPlayerId,
+    currentTurnPlayerId: currentPlayer?.id,
+    actingPlayerPosition: actingModalPlayer?.position,
+    actingPlayerMoney: actingModalPlayer?.money ?? 0,
+    enableAuction,
+  });
+  const mandatoryPropertyDecision = activeModalPermissions.isMandatoryDecision;
+  const mandatoryPropertyDecisionRef = useRef(mandatoryPropertyDecision);
   useEffect(() => {
-    activeModalRef.current = activeModal;
-  }, [activeModal]);
-  const enableAuctionRef = useRef(enableAuction);
-  useEffect(() => {
-    enableAuctionRef.current = enableAuction;
-  }, [enableAuction]);
-
-  // The ONE case where the property modal is a forced choice: landing on an
-  // UNOWNED, ownable tile while Auction is enabled. Here the player must Buy or
-  // send it to Auction — there is no "skip", so ✕ / click-outside / Escape are
-  // all disabled. With Auction OFF (or on any other tile / an owned tile) this
-  // is false and the modal keeps its normal dismiss behaviour. Defined BEFORE
-  // the Escape listener so both share the exact same condition.
-  const isMandatoryPropertyDecision = (tile: Tile | null): boolean =>
-    Boolean(tile && enableAuction && propertyOwnership[tile.id] === undefined && OWNABLE_TYPES.has(tile.type));
-  // Same decision for the CURRENTLY open modal, read by the JSX below.
-  const mandatoryPropertyDecision = isMandatoryPropertyDecision(activeModal);
+    mandatoryPropertyDecisionRef.current = mandatoryPropertyDecision;
+  }, [mandatoryPropertyDecision]);
 
   useEffect(() => {
     socketRoomRef.current = roomId;
@@ -1138,7 +1109,22 @@ export default function GameBoard() {
     setActiveAuction(next.activeAuction as AuctionState | null);
     if (typeof next.consecutiveDoubles === "number") setConsecutiveDoubles(next.consecutiveDoubles);
     if (typeof next.hasExtraTurn === "boolean") setHasExtraTurn(next.hasExtraTurn);
-    if (next.myPlayerId !== null) setMyPlayerId(next.myPlayerId);
+    if (next.myPlayerId !== null) updateMyPlayerId(next.myPlayerId);
+    // Refresh/reconnect must NEVER leak another player's card or pending purchase modal.
+    setPrivateCardModal(null);
+    setShowPrivateCardPopup(false);
+    if (
+      next.pendingAction &&
+      next.pendingAction.type === "buy_property" &&
+      next.myPlayerId !== null &&
+      next.pendingAction.playerId === next.myPlayerId &&
+      !next.activeAuction
+    ) {
+      const pendingTile = BOARD_TILES[next.pendingAction.tileId] ?? null;
+      setActiveModal(pendingTile);
+    } else {
+      setActiveModal(null);
+    }
     if (typeof next.restHousePot === "number") setRestHousePot(next.restHousePot);
     if (restored.kickVotes) setKickVotes(restored.kickVotes);
     if (next.settings) {
@@ -1258,7 +1244,11 @@ export default function GameBoard() {
     setRoomId(null);
     setRoomRole(null);
     setPeerCount(1);
-    setMyPlayerId(null);
+    updateMyPlayerId(null);
+    processedCardActionsRef.current.clear();
+    setActiveModal(null);
+    setPrivateCardModal(null);
+    setShowPrivateCardPopup(false);
     setConsecutiveDoubles(0);
     setHasExtraTurn(false);
     setSessionToken(null);
@@ -1421,16 +1411,16 @@ export default function GameBoard() {
         })
       );
     });
-    // Server-authoritative card outcome. When a peer draws a card,
-    // apply their authoritative position, money, and resulting state.
+    // Server-authoritative PUBLIC card outcome for non-drawing peers.
+    // Never reveals private card details or opens buy/claim/card modals.
     newSocket.on("card:drawn", (data: CardDrawnEvent) => {
       if (!data || !data.ok) return;
-      applyServerCardOutcomeRef.current(data, false);
+      applyServerCardOutcomeRef.current(data, "card:drawn");
     });
-    // Private card details specifically for the drawing player
+    // Server-targeted PRIVATE card details specifically for the drawing player.
     newSocket.on("card:details", (data: CardDrawnEvent) => {
       if (!data || !data.ok) return;
-      applyServerCardOutcomeRef.current(data, true);
+      applyServerCardOutcomeRef.current(data, "card:details");
     });
     // Server-authoritative bail payment. When a peer pays bail, update their
     // money, clear their inJail status, and trigger the jailbreak animation.
@@ -1579,6 +1569,11 @@ export default function GameBoard() {
           setIsMoving(false);
           setConsecutiveDoubles(0);
           setHasExtraTurn(false);
+          setPrivateCardModal(null);
+          setShowPrivateCardPopup(false);
+          if (data.currentTurnPlayerId !== myPlayerIdRef.current) {
+            setActiveModal(null);
+          }
         }
         return prev.map((p) => ({ ...p, isCurrentPlayer: p.id === data.currentTurnPlayerId }));
       });
@@ -1829,6 +1824,8 @@ export default function GameBoard() {
     newSocket.on("auction:start", (data: { auction: AuctionState }) => {
       setActiveAuction(data.auction);
       setActiveModal(null);
+      setPrivateCardModal(null);
+      setShowPrivateCardPopup(false);
       const tile = BOARD_TILES.find((t) => t.id === data.auction.tileId);
       addLog(`🔨 AUCTION STARTED for ${tile?.name || "property"}! Bidding starts at $2.`);
     });
@@ -1972,7 +1969,7 @@ export default function GameBoard() {
             if (res && res.ok && typeof res.turnDeadline === "number") setTurnDeadline(res.turnDeadline);
             // The identify ack is where a FRESH (non-rejoin) client learns which
             // seat it holds — a rejoin already knows it from playerState.me.id.
-            if (res && res.ok && typeof res.playerId === "number") setMyPlayerId(res.playerId);
+            if (res && res.ok && typeof res.playerId === "number") updateMyPlayerId(res.playerId);
             if (res && res.ok && typeof res.currentTurnPlayerId === "number") {
               setPlayers((prev) => prev.map((p) => ({ ...p, isCurrentPlayer: p.id === res.currentTurnPlayerId })));
             }
@@ -2112,17 +2109,12 @@ export default function GameBoard() {
         // the CURRENT auction setting from their refs — reading `enableAuction`
         // or `activeModal` directly here would use their mount-time values and
         // wrongly block Escape even after Auction is switched OFF.
-        const modal = activeModalRef.current;
-        const mustDecide = Boolean(
-          modal &&
-          enableAuctionRef.current &&
-          propertyOwnershipRef.current[modal.id] === undefined &&
-          OWNABLE_TYPES.has(modal.type)
-        );
-        if (mustDecide) {
+        if (mandatoryPropertyDecisionRef.current) {
           return;
         }
         setActiveModal(null);
+        setPrivateCardModal(null);
+        setShowPrivateCardPopup(false);
         setSpecialModal(null);
         setShowCardSelector(false);
         setSelectedCardValue(null);
@@ -2505,12 +2497,14 @@ export default function GameBoard() {
         // Movement is complete: ASK the server to apply it. No position is sent
         // — the server derives the destination from the roll it issued. Mirrors
         // player:rolled's broadcast flag: false when replaying a remote player's
-        // roll, so we don't echo their own move back at them.
-        if (broadcast) {
+        // roll, so we don't echo their own move back at them or trigger local
+        // card draws / purchase modals on peers' screens.
+        const isOnline = Boolean(socketRef.current?.connected && socketRoomRef.current);
+        if (broadcast && isOnline) {
           socketRef.current?.emit(
             "player:moved",
             { playerId: player.id, actionId: newActionId() },
-            (res: { ok: boolean; position?: number; from?: number; passedGo?: boolean; code?: string; error?: string; inJail?: boolean; jailTurns?: number; consecutiveDoubles?: number; hasExtraTurn?: boolean } | null) => {
+            (res: { ok: boolean; position?: number; from?: number; money?: number; passedGo?: boolean; code?: string; error?: string; inJail?: boolean; jailTurns?: number; consecutiveDoubles?: number; hasExtraTurn?: boolean } | null) => {
               // Adopt the server's computed destination. The local walk is only
               // an animation; this is where the token actually is.
               if (res && res.ok && typeof res.position === "number") {
@@ -2522,18 +2516,38 @@ export default function GameBoard() {
                       ? {
                           ...p,
                           position: res.position as number,
+                          ...(typeof res.money === "number" ? { money: res.money } : {}),
                           ...(typeof res.inJail === "boolean" ? { inJail: res.inJail, jailTurns: res.jailTurns ?? p.jailTurns } : {}),
                         }
                       : p
                   )
                 );
+                if (
+                  shouldRunLocalLanding({
+                    isOnline: true,
+                    isBroadcast: true,
+                    landingPlayerId: player.id,
+                    myPlayerId: myPlayerIdRef.current,
+                  })
+                ) {
+                  const landedTile = BOARD_TILES[res.position] ?? BOARD_TILES[currentPos];
+                  if (landedTile) handleLanding(landedTile, player.id, true);
+                }
               } else if (res && res.ok === false) {
                 addLog(`⚠️ Move refused: ${res.error || res.code || "unknown reason"}`);
               }
             }
           );
+        } else if (
+          shouldRunLocalLanding({
+            isOnline,
+            isBroadcast: broadcast,
+            landingPlayerId: player.id,
+            myPlayerId: myPlayerIdRef.current,
+          })
+        ) {
+          handleLanding(BOARD_TILES[currentPos], player.id, broadcast);
         }
-        handleLanding(BOARD_TILES[currentPos], player.id, broadcast);
         return;
       }
 
@@ -2738,50 +2752,45 @@ export default function GameBoard() {
     moveTimeoutRef.current = window.setTimeout(() => handleLanding(BOARD_TILES[targetIndex], playerId, broadcast), 300);
   };
 
-  const applyServerCardOutcome = (data: CardDrawnEvent, broadcast = true) => {
+  const applyServerCardOutcome = (data: CardDrawnEvent, source: "card:details" | "card:drawn" = "card:drawn") => {
+    if (data.actionId) {
+      const dedupeKey = `${source}:${data.actionId}`;
+      if (processedCardActionsRef.current.has(dedupeKey)) {
+        return;
+      }
+      processedCardActionsRef.current.add(dedupeKey);
+      if (processedCardActionsRef.current.size > 128) {
+        const oldest = processedCardActionsRef.current.values().next().value;
+        if (oldest) processedCardActionsRef.current.delete(oldest);
+      }
+    }
+
     const player = playersRef.current.find((p) => p.id === data.playerId);
     const pName = player?.name || `Player ${data.playerId}`;
-    const isMyCard = data.playerId === myPlayerIdRef.current;
+    const swapTarget = data.swap
+      ? playersRef.current.find((p) => p.id === data.swap?.targetId)
+      : undefined;
+    const destTile = BOARD_TILES[data.position];
+    const owner =
+      data.landingEffect?.ownerId !== undefined
+        ? playersRef.current.find((p) => p.id === data.landingEffect?.ownerId)
+        : undefined;
 
-    // Only log detailed card info if this player drew it OR if roll data is present (private ack)
-    if (data.roll !== undefined) {
-      if (data.kind === "treasure") {
-        if (data.roll <= 2) {
-          addLog(`${pName} drew Treasure (${data.roll}): +$100 from the bank.`);
-        } else if (data.roll <= 4) {
-          addLog(`${pName} drew Treasure (${data.roll}): +$200 and a free Movement Card.`);
-        } else if (data.roll === 5) {
-          addLog(`${pName} drew Treasure (${data.roll}): advances to the nearest Airport.`);
-        } else {
-          addLog(`${pName} drew Treasure (${data.roll}): pays -$150 luxury tax.`);
-        }
-      } else {
-        if (data.roll <= 2) {
-          addLog(`${pName} drew Surprise (${data.roll}): sent straight to JAIL.`);
-        } else if (data.roll <= 4) {
-          addLog(`${pName} drew Surprise (${data.roll}): jumps forward 8 spaces.`);
-        } else if (data.roll === 5) {
-          addLog(`${pName} drew Surprise (${data.roll}): receives a $250 dividend.`);
-        } else {
-          if (data.swap) {
-            const target = playersRef.current.find((p) => p.id === data.swap?.targetId);
-            addLog(`${pName} drew Surprise (${data.roll}): swapped places with ${target?.name || `Player ${data.swap.targetId}`}.`);
-          } else {
-            addLog(`${pName} drew Surprise (${data.roll}): no one else to swap with.`);
-          }
-        }
-      }
-    } else {
-      // Public broadcast (no roll): only log generic card draw for other players
-      addLog(`${pName} drew a ${data.kind === "treasure" ? "Treasure" : "Surprise"} card.`);
+    const resolution = resolveCardEventForClient(data, {
+      source,
+      myPlayerId: myPlayerIdRef.current,
+      playerName: pName,
+      swapTargetName: swapTarget?.name ?? data.swap?.targetName ?? null,
+      destTileName: destTile?.name ?? null,
+      ownerName: owner?.name ?? null,
+    });
+
+    for (const msg of resolution.logMessages) {
+      addLog(msg);
     }
 
-    if (data.grantSkillCard && data.playerId === myPlayerIdRef.current) {
+    if (resolution.grantSkillCardToMe) {
       setHasSkillCard(true);
-    }
-
-    if (data.grantJailCard) {
-      addLog(`🎉 ${pName} received a Get Out of Jail Free card!`);
     }
 
     setPlayers((prev) =>
@@ -2808,39 +2817,17 @@ export default function GameBoard() {
       })
     );
 
-    if (data.position !== data.fromPosition && data.card?.movementType !== "jail") {
-      const destTile = BOARD_TILES[data.position];
-      if (data.landingEffect?.type === "unowned_property") {
-        addLog(`${pName} advanced to ${destTile?.name || `tile ${data.position}`}.`);
-        if (data.playerId === myPlayerIdRef.current && destTile) {
-          setActiveModal(destTile);
+    // Private card details and buy/auction prompts ONLY ever open for the
+    // drawing player receiving the server's targeted `card:details` event.
+    // Peers receiving `card:drawn` NEVER mutate privateCardModal or activeModal.
+    if (resolution.isPrivateForMe) {
+      setPrivateCardModal(resolution.privateCardBanner);
+      setShowPrivateCardPopup(resolution.shouldShowCardPopup);
+      if (resolution.shouldOpenPropertyModal && resolution.propertyModalTileId !== null) {
+        const tileToOpen = BOARD_TILES[resolution.propertyModalTileId];
+        if (tileToOpen) {
+          setActiveModal(tileToOpen);
         }
-      } else if (data.landingEffect?.type === "rent") {
-        const owner = playersRef.current.find((p) => p.id === data.landingEffect?.ownerId);
-        const rentPaid = data.landingEffect.paid ?? data.landingEffect.amount ?? 0;
-        if (rentPaid > 0) {
-          addLog(`${pName} advanced to ${destTile?.name || `tile ${data.position}`} and paid -$${rentPaid} rent to ${owner?.name || `Player ${data.landingEffect.ownerId}`}.`);
-        } else if (data.landingEffect.isMortgaged) {
-          addLog(`${pName} advanced to ${destTile?.name || `tile ${data.position}`} (owned by ${owner?.name || `Player ${data.landingEffect.ownerId}`}) but it is MORTGAGED and collects no rent.`);
-        } else {
-          addLog(`${pName} advanced to ${destTile?.name || `tile ${data.position}`} — no rent due.`);
-        }
-      } else if (data.landingEffect?.type === "tax") {
-        addLog(`${pName} advanced to ${destTile?.name || `tile ${data.position}`} and paid -$${data.landingEffect.paid ?? data.landingEffect.amount} tax.`);
-      } else if (data.landingEffect?.type === "club") {
-        addLog(`${pName} advanced to CLUB and paid -$${data.landingEffect.paid ?? data.landingEffect.fee} fee.`);
-      } else if (data.landingEffect?.type === "rest_house") {
-        if ((data.landingEffect.payout || 0) > 0) {
-          addLog(`${pName} advanced to REST HOUSE and collected +$${data.landingEffect.payout}.`);
-        } else {
-          addLog(`${pName} advanced to REST HOUSE.`);
-        }
-      } else if (data.card?.movementType === "nearest_airport" || data.card?.movementType === "forward_8") {
-        addLog(`${pName} advanced to ${destTile?.name || `tile ${data.position}`}.`);
-        moveTimeoutRef.current = window.setTimeout(
-          () => handleLanding(destTile, data.playerId, broadcast),
-          300
-        );
       }
     }
   };
@@ -2855,13 +2842,20 @@ export default function GameBoard() {
     const player = playersRef.current.find((p) => p.id === playerId);
     if (!player) return;
 
-    if (broadcast && socketRef.current?.connected) {
-      socketRef.current.emit(
+    const isOnline = Boolean(socketRef.current?.connected && socketRoomRef.current);
+    if (isOnline) {
+      // NEVER run the offline/local card engine for a peer's replayed roll in
+      // networked multiplayer — peers receive public updates via `card:drawn`.
+      if (!broadcast || playerId !== myPlayerIdRef.current) {
+        return;
+      }
+      const actionId = newActionId();
+      socketRef.current?.emit(
         "card:draw",
-        { playerId, actionId: newActionId() },
+        { playerId, actionId },
         (res: CardDrawnEvent | null) => {
           if (res && res.ok) {
-            applyServerCardOutcome(res, true);
+            applyServerCardOutcome(res, "card:details");
           } else if (res && res.ok === false) {
             addLog(`⚠️ Card draw refused: ${res.error || res.code || "unknown reason"}`);
           }
@@ -3131,6 +3125,9 @@ export default function GameBoard() {
           }
           return;
         }
+        if (!broadcast && socketRef.current?.connected && socketRoomRef.current) {
+          return;
+        }
 
         if (player.money < rent) {
           declareBankruptcy(playerId, ownerId);
@@ -3147,7 +3144,18 @@ export default function GameBoard() {
         addLog(`${player.name} paid -$${rent} rent to ${owner?.name} (+$${rent}) on ${tile.name}.`);
       } else {
         setPlayers((prev) => prev.map((p) => (p.id === playerId ? { ...p, mood: "happy" } : p)));
-        if (!ownerId) setActiveModal(tile);
+        const isOnline = Boolean(socketRef.current?.connected && socketRoomRef.current);
+        if (
+          !ownerId &&
+          shouldRunLocalLanding({
+            isOnline,
+            isBroadcast: broadcast,
+            landingPlayerId: playerId,
+            myPlayerId: myPlayerIdRef.current,
+          })
+        ) {
+          setActiveModal(tile);
+        }
       }
       return;
     }
@@ -3496,20 +3504,24 @@ export default function GameBoard() {
   // This effect is no longer needed since we handle timeout by eliminating the player
 
   const buyProperty = (tile: Tile) => {
-    if (winner || !currentPlayer || !OWNABLE_TYPES.has(tile.type) || propertyOwnership[tile.id]) return;
+    const buyer = roomId ? myPlayer : currentPlayer;
+    if (winner || !buyer || (roomId && !isMyTurn) || !OWNABLE_TYPES.has(tile.type) || propertyOwnership[tile.id]) return;
+    if (buyer.position !== tile.id) return;
     const cost = parsePrice(tile.price);
-    if (cost === null || cost <= 0 || currentPlayer.money < cost) return;
+    if (cost === null || cost <= 0 || buyer.money < cost) return;
 
     setPlayers((prev) =>
-      prev.map((p) => (p.id === currentPlayer.id ? { ...p, money: p.money - cost } : p))
+      prev.map((p) => (p.id === buyer.id ? { ...p, money: p.money - cost } : p))
     );
-    setPropertyOwnership((prev) => ({ ...prev, [tile.id]: currentPlayer.id }));
-    addLog(`${currentPlayer.name} bought ${tile.name} for -${tile.price}`);
+    setPropertyOwnership((prev) => ({ ...prev, [tile.id]: buyer.id }));
+    addLog(`${buyer.name} bought ${tile.name} for -${tile.price}`);
     // The server does NOT read this price — it charges its own authoritative
     // price from backend/game/board.js. It is sent only so the broadcast payload
     // carries the display value for peers.
-    socketRef.current?.emit("property:bought", { tileId: tile.id, playerId: currentPlayer.id, actionId: newActionId() });
+    socketRef.current?.emit("property:bought", { tileId: tile.id, playerId: buyer.id, actionId: newActionId() });
     setActiveModal(null);
+    setPrivateCardModal(null);
+    setShowPrivateCardPopup(false);
   };
 
   // ================= TRADE & NEGOTIATION HANDLERS =================
@@ -3720,6 +3732,9 @@ export default function GameBoard() {
   // ================= AUCTION SYSTEM HANDLERS =================
   const startAuction = (tile: Tile) => {
     if (!enableAuction) return;
+    const initiator = roomId ? myPlayer : currentPlayer;
+    if (!initiator || (roomId && !isMyTurn)) return;
+    if (initiator.position !== tile.id || propertyOwnership[tile.id] !== undefined) return;
 
     const newAuction: AuctionState = {
       id: `auc-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
@@ -3730,9 +3745,27 @@ export default function GameBoard() {
       timeLeft: 15,
     };
 
-    setActiveAuction(newAuction);
     setActiveModal(null);
-    socketRef.current?.emit("auction:start", { auction: newAuction });
+    setPrivateCardModal(null);
+    setShowPrivateCardPopup(false);
+
+    if (socketRef.current?.connected && roomId) {
+      socketRef.current.emit(
+        "auction:start",
+        { playerId: initiator.id, auction: newAuction },
+        (res: { ok: boolean; auction?: AuctionState; error?: string; code?: string } | null) => {
+          if (res && res.ok) {
+            setActiveAuction(res.auction ?? newAuction);
+            addLog(`🔨 AUCTION STARTED for ${tile.name}! Bidding starts at $2.`);
+          } else if (res && res.ok === false) {
+            addLog(`⚠️ Auction refused: ${res.error || res.code || "unknown reason"}`);
+          }
+        }
+      );
+      return;
+    }
+
+    setActiveAuction(newAuction);
     addLog(`🔨 AUCTION STARTED for ${tile.name}! Bidding starts at $2.`);
   };
 
@@ -5045,7 +5078,14 @@ export default function GameBoard() {
               className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-2 sm:p-3 md:p-[4vmin] backdrop-blur-md overflow-y-auto"
               // With Auction ON and an unowned ownable tile, the player must
               // choose Buy or Auction — clicking the backdrop must NOT dismiss.
-              onClick={mandatoryPropertyDecision ? undefined : () => setActiveModal(null)}
+              onClick={
+                mandatoryPropertyDecision
+                  ? undefined
+                  : () => {
+                      setActiveModal(null);
+                      setPrivateCardModal(null);
+                    }
+              }
             >
               <div className="relative w-full max-w-[360px] md:w-[42vmin] max-h-[92dvh] my-auto flex flex-col pt-5" onClick={(e) => e.stopPropagation()}>
                 {/* Flag / icon badge - centered on the card's top edge, half
@@ -5079,11 +5119,24 @@ export default function GameBoard() {
                         className="mt-1 md:mt-[0.6vmin] text-xs md:text-[1.1vmin] font-bold uppercase tracking-widest"
                         style={{ color: getTileOwner(activeModal.id)!.color }}
                       >
-                        {getTileOwner(activeModal.id)!.id === currentPlayer?.id
+                        {activeModalPermissions.isOwnedByMe
                           ? "Your Property"
                           : `${getTileOwner(activeModal.id)!.name}'s Property`}
                       </div>
                     )}
+                    {privateCardModal &&
+                      privateCardModal.hasUnownedPropertyDecision &&
+                      privateCardModal.destinationTileId === activeModal.id &&
+                      (!roomId || privateCardModal.playerId === myPlayerId) && (
+                        <div className="mt-2 rounded-lg border border-amber-400/35 bg-amber-950/50 px-2.5 py-1.5 text-center">
+                          <div className="text-[10px] md:text-[1vmin] font-black uppercase tracking-widest text-amber-300">
+                            {privateCardModal.kind === "treasure" ? "🎁" : "❓"} {privateCardModal.title} (Roll {privateCardModal.roll})
+                          </div>
+                          <div className="mt-0.5 text-xs md:text-[1.15vmin] font-semibold text-amber-100">
+                            {privateCardModal.description}
+                          </div>
+                        </div>
+                      )}
                   </div>
 
                   <div className="p-3.5 sm:p-4 md:p-[2.5vmin] overflow-y-auto">
@@ -5166,7 +5219,7 @@ export default function GameBoard() {
                       )}
                     </div>
 
-                    {getTileOwner(activeModal.id)?.id === currentPlayer?.id &&
+                    {activeModalPermissions.canManageOwnedProperty &&
                       (() => {
                         const isUpgradable = PROPERTY_TYPES.has(activeModal.type);
                         const currentHouses = propertyHouses[activeModal.id] || 0;
@@ -5188,12 +5241,12 @@ export default function GameBoard() {
                         const canDegrade = currentHouses > 0;
 
                         const groupTiles = BOARD_TILES.filter((t) => t.type === activeModal.type);
-                        const hasMonopoly = groupTiles.every((t) => propertyOwnership[t.id] === currentPlayer?.id);
+                        const hasMonopoly = groupTiles.every((t) => propertyOwnership[t.id] === actingModalPlayer?.id);
                         const hasUneven = groupTiles.some((t) => t.id !== activeModal.id && (propertyHouses[t.id] || 0) < currentHouses);
                         const groupHasHouses = groupTiles.some((t) => (propertyHouses[t.id] || 0) > 0);
                         const groupHasMortgage = groupTiles.some((t) => propertyMortgaged[t.id]);
-                        const cantAffordUpgrade = (currentPlayer?.money ?? 0) < upgradeCost;
-                        const cantAffordUnmortgage = (currentPlayer?.money ?? 0) < unmortgageCost;
+                        const cantAffordUpgrade = (actingModalPlayer?.money ?? 0) < upgradeCost;
+                        const cantAffordUnmortgage = (actingModalPlayer?.money ?? 0) < unmortgageCost;
 
                         return (
                           <div className="mt-3 md:mt-[2vmin] space-y-2 md:space-y-[1vmin]">
@@ -5256,20 +5309,21 @@ export default function GameBoard() {
                         );
                       })()}
 
-                    {!getTileOwner(activeModal.id) && OWNABLE_TYPES.has(activeModal.type) && (
+                    {activeModalPermissions.canDecideUnowned && (
                       <div className="mt-3 md:mt-[2vmin] flex gap-2 md:gap-[1vmin]">
                         <button
                           onClick={() => buyProperty(activeModal)}
-                          disabled={(currentPlayer?.money ?? 0) < (parsePrice(activeModal.price) || 0)}
+                          disabled={!activeModalPermissions.canBuy}
                           className="flex-1 flex items-center justify-center min-h-[44px] rounded-lg md:rounded-[0.9vmin] border border-green-500 bg-green-950/60 py-2.5 px-2 md:py-[1.4vmin] text-xs sm:text-sm md:text-[1.3vmin] font-black uppercase text-green-100 shadow-[inset_0_0_1.4vmin_rgba(34,197,94,0.55),0_0_0.8vmin_rgba(34,197,94,0.35)] transition-all duration-200 hover:scale-[1.03] hover:border-green-400 hover:bg-green-600/70 hover:text-white active:scale-95 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:scale-100 cursor-pointer"
                         >
                           Buy for {activeModal.price}
                         </button>
-                        {enableAuction && (
+                        {activeModalPermissions.canAuction && (
                           <button
                             onClick={() => {
                               const tileToAuction = activeModal;
                               setActiveModal(null);
+                              setPrivateCardModal(null);
                               startAuction(tileToAuction);
                             }}
                             className="flex-1 flex items-center justify-center min-h-[44px] rounded-lg md:rounded-[0.9vmin] border border-amber-500 bg-amber-950/60 py-2.5 px-2 md:py-[1.4vmin] text-xs sm:text-sm md:text-[1.3vmin] font-black uppercase text-amber-100 shadow-[inset_0_0_1.4vmin_rgba(245,158,11,0.55),0_0_0.8vmin_rgba(245,158,11,0.35)] transition-all duration-200 hover:scale-[1.03] hover:border-amber-400 hover:bg-amber-600/70 hover:text-white active:scale-95 cursor-pointer"
@@ -5293,7 +5347,10 @@ export default function GameBoard() {
                 {/* Forced-choice modal: no ✕ — Buy or Auction are the only exits. */}
                 {!mandatoryPropertyDecision && (
                   <button
-                    onClick={() => setActiveModal(null)}
+                    onClick={() => {
+                      setActiveModal(null);
+                      setPrivateCardModal(null);
+                    }}
                     aria-label="Close modal"
                     className="absolute right-1 top-6 z-30 flex h-10 w-10 md:h-8 md:w-8 items-center justify-center rounded-full bg-black/50 text-base md:text-[2vmin] text-white/70 hover:bg-black/75 hover:text-white cursor-pointer"
                   >
@@ -5303,6 +5360,73 @@ export default function GameBoard() {
               </div>
             </div>
           )}
+
+          {/* ================= PRIVATE DRAWN CARD MODAL (DRAWING PLAYER ONLY) ================= */}
+          {showPrivateCardPopup &&
+            privateCardModal &&
+            (!roomId || privateCardModal.playerId === myPlayerId) && (
+              <div
+                className="fixed inset-0 z-[105] flex items-center justify-center bg-black/75 p-3 md:p-[4vmin] backdrop-blur-md"
+                onClick={() => {
+                  setShowPrivateCardPopup(false);
+                  setPrivateCardModal(null);
+                }}
+              >
+                <div
+                  className="w-full max-w-[380px] md:w-[46vmin] rounded-2xl md:rounded-[1.8vmin] border border-amber-400/35 bg-[#161224] p-5 md:p-[3vmin] shadow-2xl text-center"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="mb-2 text-3xl md:text-[4vmin]">
+                    {privateCardModal.kind === "treasure" ? "🎁" : "❓"}
+                  </div>
+                  <div className="text-[11px] md:text-[1.1vmin] font-black uppercase tracking-widest text-amber-300/80">
+                    Private Card • Roll {privateCardModal.roll}
+                  </div>
+                  <h3 className="mt-1 text-lg md:text-[2.4vmin] font-black uppercase tracking-wider text-white">
+                    {privateCardModal.title}
+                  </h3>
+                  <p className="mt-3 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-3 text-sm md:text-[1.45vmin] font-semibold text-gray-100">
+                    {privateCardModal.description}
+                  </p>
+                  <div className="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs md:text-[1.2vmin] font-bold">
+                    {privateCardModal.moneyDelta > 0 && (
+                      <span className="rounded-lg border border-emerald-500/40 bg-emerald-950/60 px-2.5 py-1 text-emerald-300">
+                        +${privateCardModal.moneyDelta}
+                      </span>
+                    )}
+                    {privateCardModal.moneyDelta < 0 && (
+                      <span className="rounded-lg border border-red-500/40 bg-red-950/60 px-2.5 py-1 text-red-300">
+                        -${Math.abs(privateCardModal.moneyDelta)}
+                      </span>
+                    )}
+                    {privateCardModal.grantSkillCard && (
+                      <span className="rounded-lg border border-indigo-400/40 bg-indigo-950/60 px-2.5 py-1 text-indigo-200">
+                        🃏 +1 Movement Card
+                      </span>
+                    )}
+                    {privateCardModal.grantJailCard && (
+                      <span className="rounded-lg border border-amber-400/40 bg-amber-950/60 px-2.5 py-1 text-amber-200">
+                        🔓 Get Out of Jail Free
+                      </span>
+                    )}
+                    {privateCardModal.passedGo && privateCardModal.salary > 0 && (
+                      <span className="rounded-lg border border-emerald-500/40 bg-emerald-950/60 px-2.5 py-1 text-emerald-300">
+                        🏁 Passed START +${privateCardModal.salary}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    onClick={() => {
+                      setShowPrivateCardPopup(false);
+                      setPrivateCardModal(null);
+                    }}
+                    className="mt-4 w-full flex items-center justify-center min-h-[44px] rounded-xl border border-indigo-400/50 bg-indigo-600/80 py-2.5 text-xs sm:text-sm md:text-[1.3vmin] font-black uppercase tracking-wider text-white transition hover:bg-indigo-500 active:scale-95 cursor-pointer"
+                  >
+                    Continue
+                  </button>
+                </div>
+              </div>
+            )}
 
           {/* ================= SPECIAL RULE MODALS ================= */}
           {specialModal && (
