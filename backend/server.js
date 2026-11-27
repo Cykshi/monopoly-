@@ -164,6 +164,7 @@ class GameRoom {
     // of "has the game begun", not a client flag. Persisted so a restart mid-game
     // doesn't silently reopen the roster for editing.
     this.isGameStarted = false;
+    this.startedAt = null;
     // The room's player CEILING (2..6). Deliberately a maximum rather than a
     // required headcount: the game may start with any count from 2 up to this,
     // and room:join refuses once this many real seats exist.
@@ -847,6 +848,7 @@ function rehydrateRoom(data) {
     room.turnDeadline = null;
   }
   room.isGameStarted = !!data.isGameStarted;
+  room.startedAt = Number.isFinite(data.startedAt) ? data.startedAt : null;
   room.maxPlayers = Number.isInteger(data.maxPlayers)
     ? Math.min(MAX_PLAYERS_LIMIT, Math.max(MIN_PLAYERS, data.maxPlayers))
     : MAX_PLAYERS_DEFAULT;
@@ -968,6 +970,25 @@ function normalizeRoomSettings(incoming, current = DEFAULT_ROOM_SETTINGS) {
     enableAuction,
     enableMovementCards,
   };
+}
+
+function validateRoomSettings(settings) {
+  if (!settings || typeof settings !== 'object') return false;
+  if (typeof settings.fastMode !== 'boolean') return false;
+  if (settings.restHouseMode !== 'pot' && settings.restHouseMode !== 'rest') return false;
+  if (typeof settings.enableTrading !== 'boolean') return false;
+  if (typeof settings.enableMortgage !== 'boolean') return false;
+  if (typeof settings.jailCollectsRent !== 'boolean') return false;
+  if (typeof settings.enableAuction !== 'boolean') return false;
+  if (typeof settings.enableMovementCards !== 'boolean') return false;
+  return true;
+}
+
+// Identify the current host's public playerId without ever exposing hostToken.
+function getHostPlayerId(room) {
+  if (!room || !room.hostToken) return null;
+  const host = room.players.find(p => p.sessionToken && p.sessionToken === room.hostToken);
+  return host ? host.id : null;
 }
 
 // A "seat" is a player the server has actually created a record for. The seeded
@@ -1176,6 +1197,7 @@ function serializeRoomState(room, viewerPlayerId = null) {
   return {
     roomId: room.roomId,
     hostId: room.hostId,
+    hostPlayerId: getHostPlayerId(room),
     connectedCount: room.sockets.size,
     players: publicPlayers(room),
     propertyOwnership: room.propertyOwnership,
@@ -1187,6 +1209,7 @@ function serializeRoomState(room, viewerPlayerId = null) {
     // So a (re)joining client knows whether the roster is still editable — the
     // picker renders read-only once the game has begun.
     isGameStarted: room.isGameStarted === true,
+    startedAt: room.startedAt ?? null,
     // Game-over state, so a rejoining client repaints the win overlay instead of
     // sitting on a frozen board with no explanation.
     isGameOver: room.isGameOver === true,
@@ -1239,8 +1262,13 @@ function serializePlayerState(room, player) {
     room.activeAuction.tileId !== undefined
   ) ? room.activeAuction : null;
 
+  const isHost = Boolean(room.hostToken && player.sessionToken && room.hostToken === player.sessionToken);
+
   return {
     me: publicPlayer(player),
+    role: isHost ? 'host' : 'guest',
+    isHost,
+    hostPlayerId: getHostPlayerId(room),
     players: publicPlayers(room),
     ownedProperties,
     ownedPropertyIds: ownedProperties.map(p => p.tileId),
@@ -1548,6 +1576,9 @@ io.on('connection', (socket) => {
     const playerState = serializePlayerState(room, player);
 
     const role = room.hostToken === token ? 'host' : 'guest';
+    if (role === 'host') {
+      room.hostId = socket.id;
+    }
     console.log(`♻️  Socket ${socket.id} re-joined room ${room.roomId} as ${role} (token ${token.slice(0, 8)}…, restoring ${playerState.ownedProperties.length} propert${playerState.ownedProperties.length === 1 ? 'y' : 'ies'})`);
     emitRoomJoined(room, role, token, playerState);
     socket.to(room.roomId).emit('room:peer-joined', {
@@ -1556,7 +1587,7 @@ io.on('connection', (socket) => {
     });
 
     if (typeof ack === 'function') {
-      ack({ ok: true, roomId: room.roomId, token, rejoined: true, playerId: player.id, role, playerState });
+      ack({ ok: true, roomId: room.roomId, token, rejoined: true, playerId: player.id, role, isHost: role === 'host', playerState });
     }
   });
 
@@ -2059,6 +2090,85 @@ io.on('connection', (socket) => {
     io.to(room.roomId).emit('room:players', serializeRoomState(room));
     console.log(`⚙️ Room ${room.roomId}: Settings updated by host:`, JSON.stringify(room.settings));
     if (typeof ack === 'function') ack({ ok: true, settings: room.settings });
+  });
+
+  // Authoritative Start Game transition.
+  // Enforces host-only authorization, lobby readiness, settings validity, and
+  // single-start idempotency, then broadcasts `game:started` + authoritative
+  // room/turn state to EVERY player in the room simultaneously.
+  function startGameForRoom(room, startedByPlayerId) {
+    if (room.isGameOver) {
+      return { ok: false, code: 'GAME_OVER', error: 'This game is already over.' };
+    }
+    if (room.isGameStarted) {
+      return { ok: false, code: 'GAME_ALREADY_STARTED', error: 'The game has already started.' };
+    }
+    const count = seatedCount(room);
+    if (count < MIN_PLAYERS) {
+      return {
+        ok: false,
+        code: 'NOT_ENOUGH_PLAYERS',
+        error: `A game needs at least ${MIN_PLAYERS} players (only ${count} seated).`,
+      };
+    }
+    if (
+      !Number.isInteger(room.maxPlayers) ||
+      room.maxPlayers < MIN_PLAYERS ||
+      room.maxPlayers > MAX_PLAYERS_LIMIT ||
+      count > room.maxPlayers
+    ) {
+      return { ok: false, code: 'INVALID_SETTINGS', error: 'Invalid max players configuration.' };
+    }
+    if (!validateRoomSettings(room.settings)) {
+      return { ok: false, code: 'INVALID_SETTINGS', error: 'Invalid room settings configuration.' };
+    }
+
+    room.isGameStarted = true;
+    room.startedAt = Date.now();
+    room.consecutiveDoubles = 0;
+    room.hasExtraTurn = false;
+    room.pendingAction = null;
+    room.settledCardLanding = null;
+    room.seedTurn();
+    room.syncTurnFlags();
+    room.startTurnTimer((r) => handleTurnTimeout(r, io));
+    persistRoom(room);
+
+    const state = serializeRoomState(room);
+    console.log(`🎮 Room ${room.roomId}: game started by host Player ${startedByPlayerId} (${count} players) — settings & lobby locked`);
+    io.to(room.roomId).emit('game:started', {
+      ...state,
+      startedBy: startedByPlayerId,
+    });
+    io.to(room.roomId).emit('room:players', state);
+    io.to(room.roomId).emit('turn:changed', {
+      currentTurnPlayerId: room.currentTurnPlayerId,
+      turnDeadline: room.turnDeadline,
+      consecutiveDoubles: 0,
+      hasExtraTurn: false,
+    });
+
+    return { ok: true, state };
+  }
+
+  socket.on('game:start', (data, ack) => {
+    const { room, player, error } = lobbyPlayer();
+    if (error) { if (typeof ack === 'function') ack(error); return; }
+
+    // Strict server-side host authorization via durable hostToken (never trust
+    // client-supplied role/isHost/playerId fields).
+    const hostToken = room.hostToken;
+    const token = socketToken.get(socket.id) || socket.data.sessionToken;
+    if (!hostToken || token !== hostToken) {
+      return reject(ack, 'NOT_HOST', 'Only the host can start the game.');
+    }
+
+    const result = startGameForRoom(room, player.id);
+    if (!result.ok) {
+      return reject(ack, result.code, result.error);
+    }
+
+    if (typeof ack === 'function') ack({ ok: true, state: result.state });
   });
 
   socket.on('player:set-color', (data, ack) => {
@@ -2855,41 +2965,22 @@ io.on('connection', (socket) => {
     room.pendingAction = null;
     room.settledCardLanding = null;
 
-    // The first roll is the moment the game actually begins (the client flips
-    // its own isGameStarted on the same press). Stamping it server-side is what
-    // makes the name/colour lock authoritative: player:set-name / player:set-color
-    // check this flag, so a client can't keep editing the roster mid-game just by
-    // leaving its own local flag false.
+    // The first roll can also open the game, but ONLY if the requester is the
+    // current host and the lobby is ready (at least MIN_PLAYERS seated).
+    // Broadcasting `game:started` ensures all peers transition simultaneously.
     if (!room.isGameStarted) {
-      // A game needs at least MIN_PLAYERS real seats. The client gates its own
-      // Start/roll on this, but the first roll is what actually opens the game,
-      // so enforce it here too — otherwise a lone client could start solo just
-      // by rolling (or by leaving its local flag false).
-      if (seatedCount(room) < MIN_PLAYERS) {
+      const token = socketToken.get(socket.id) || socket.data.sessionToken;
+      if (!room.hostToken || token !== room.hostToken) {
+        room.clearRoll();
+        return reject(ack, 'NOT_HOST', 'Only the host can start the game.');
+      }
+      const startResult = startGameForRoom(room, rollerId);
+      if (!startResult.ok) {
         // The game never started, so the roll we just made must not linger: a
         // refused roll must not be spendable later.
         room.clearRoll();
-        return reject(ack, 'NOT_ENOUGH_PLAYERS', `A game needs at least ${MIN_PLAYERS} players (only ${seatedCount(room)} seated).`);
+        return reject(ack, startResult.code, startResult.error);
       }
-      room.isGameStarted = true;
-      persistRoom(room);
-      console.log(`🎮 Room ${roomId}: game started — name/colour editing locked`);
-      // The turn clock is gated on isGameStarted, so THIS is where it starts
-      // running for real. It is armed on the ROLLER directly rather than through
-      // ensureTurnClock(): that helper arms whatever turn the room holds, which
-      // only equals the roller while the turn is already seeded to them. If the
-      // server's seed ever points at a different seat, arming the seeded turn
-      // would time that OTHER player out of a game they have not had a turn in.
-      room.startTurnTimer((r) => handleTurnTimeout(r, io));
-      // The clock is armed for the opening turn, so publish the deadline now.
-      // Identify already happened (a player must identify before they can roll),
-      // so without this broadcast the first turn would run on a live server clock
-      // while advertising `turnDeadline: null` — every client would fall back to
-      // its own local tick and show a countdown that matches nothing.
-      io.to(roomId).emit('turn:changed', {
-        currentTurnPlayerId: room.currentTurnPlayerId,
-        turnDeadline: room.turnDeadline
-      });
     }
 
     console.log(`🎲 Room ${roomId}: Player ${rollerId} rolled ${roll.dice[0]} + ${roll.dice[1]} = ${roll.total} (seq ${roll.seq})`);
@@ -3094,6 +3185,17 @@ io.on('connection', (socket) => {
     const pending = room.lastRoll;
     if (pending && pending.playerId === actor.id && pending.consumed !== true) {
       return reject(ack, 'ROLL_ALREADY_PENDING', 'Move with your current roll before using a card.');
+    }
+
+    if (!room.isGameStarted) {
+      const token = socketToken.get(socket.id) || socket.data.sessionToken;
+      if (!room.hostToken || token !== room.hostToken) {
+        return reject(ack, 'NOT_HOST', 'Only the host can start the game.');
+      }
+      const startResult = startGameForRoom(room, actor.id);
+      if (!startResult.ok) {
+        return reject(ack, startResult.code, startResult.error);
+      }
     }
 
     // Playing a movement card resets consecutive doubles and cancels any extra roll

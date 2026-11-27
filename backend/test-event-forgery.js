@@ -105,6 +105,7 @@ const SERVER_ONLY_EVENTS = [
   'rest-house:resolved',
   'tax:paid',
   'card:details',
+  'game:started',
 ];
 
 (async () => {

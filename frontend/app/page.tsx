@@ -13,6 +13,11 @@ import {
   type CardEventPayload,
   type PrivateCardModalState,
 } from "@/lib/card-privacy";
+import {
+  computeStartGameControls,
+  extractAuthoritativeStartState,
+  type GameStartedPayload,
+} from "@/lib/start-game";
 
 interface Tile {
   id: number;
@@ -576,6 +581,7 @@ export default function GameBoard() {
   // Handshake key deduplication ref so a reconnect cannot apply playerState twice.
   const lastRestoredHandshakeKeyRef = useRef<string | null>(null);
   const applyServerCardOutcomeRef = useRef<(data: CardDrawnEvent, source: "card:details" | "card:drawn") => void>(() => {});
+  const applyGameStartedRef = useRef<(payload: GameStartedPayload) => void>(() => {});
   // Deduplicates card outcomes so the drawing player never processes both the
   // card:draw ack and the targeted card:details event for the same actionId.
   const processedCardActionsRef = useRef<Set<string>>(new Set());
@@ -698,6 +704,11 @@ export default function GameBoard() {
 
   // Game Setup & Settings states (editable before game start, locked after)
   const [isGameStarted, setIsGameStarted] = useState(false);
+  const [isStartingGame, setIsStartingGame] = useState(false);
+  const isGameStartedRef = useRef(false);
+  useEffect(() => {
+    isGameStartedRef.current = isGameStarted;
+  }, [isGameStarted]);
   const [startingCash, setStartingCash] = useState(DISPLAY_STARTING_MONEY);
   const [passStartBonus, setPassStartBonus] = useState(PASS_START_BONUS);
   const [landStartBonus, setLandStartBonus] = useState(LAND_START_BONUS);
@@ -797,6 +808,7 @@ export default function GameBoard() {
 
   const handlePlayerCountChange = (count: number) => {
     if (isGameStarted) return;
+    if (roomId && roomRole === "guest") return;
     if (count < 2 || count > 6) return;
 
     // This is a CEILING, not a headcount. The board keeps all 6 seats available
@@ -847,45 +859,122 @@ export default function GameBoard() {
   };
 
   const handleStartingCashChange = (cash: number) => {
-    if (isGameStarted) return;
+    if (isGameStarted || (roomId && roomRole === "guest")) return;
     setStartingCash(cash);
     setPlayers((prev) => prev.map((p) => ({ ...p, money: cash })));
     addLog(`⚙️ Starting cash updated to $${cash.toLocaleString()}`);
   };
 
   const handleBonusPresetChange = (passBonus: number, landBonus: number) => {
-    if (isGameStarted) return;
+    if (isGameStarted || (roomId && roomRole === "guest")) return;
     setPassStartBonus(passBonus);
     setLandStartBonus(landBonus);
     addLog(`⚙️ START bonus updated: Pass +$${passBonus} / Land +$${landBonus}`);
   };
 
   const handlePassBonusChange = (value: number) => {
-    if (isGameStarted) return;
+    if (isGameStarted || (roomId && roomRole === "guest")) return;
     setPassStartBonus(value);
     addLog(`⚙️ Pass START bonus updated to +$${value}`);
   };
 
   const handleLandBonusChange = (value: number) => {
-    if (isGameStarted) return;
+    if (isGameStarted || (roomId && roomRole === "guest")) return;
     setLandStartBonus(value);
     addLog(`⚙️ Land START bonus updated to +$${value}`);
   };
 
+  const applyGameStarted = useCallback((payload: GameStartedPayload) => {
+    const normalized = extractAuthoritativeStartState(payload);
+    if (!normalized) return;
+
+    const alreadyStarted = isGameStartedRef.current;
+    isGameStartedRef.current = true;
+    setIsStartingGame(false);
+    setIsGameStarted(true);
+    setServerGameStarted(true);
+    setGamePhase("YOUR TURN");
+
+    if (normalized.players) {
+      setPlayers((prev) => {
+        const merged = mergeServerRoster(normalized.players as unknown as Player[], prev);
+        return normalized.currentTurnPlayerId !== null
+          ? merged.map((p) => ({ ...p, isCurrentPlayer: p.id === normalized.currentTurnPlayerId }))
+          : merged;
+      });
+    } else if (normalized.currentTurnPlayerId !== null) {
+      const turnId = normalized.currentTurnPlayerId;
+      setPlayers((prev) => prev.map((p) => ({ ...p, isCurrentPlayer: p.id === turnId })));
+    }
+
+    if (normalized.settings) {
+      const s = normalized.settings;
+      if (typeof s.fastMode === "boolean") setFastMode(s.fastMode);
+      if (s.restHouseMode === "pot" || s.restHouseMode === "rest") setRestHouseMode(s.restHouseMode);
+      if (typeof s.enableTrading === "boolean") setEnableTrading(s.enableTrading);
+      if (typeof s.enableMortgage === "boolean") setEnableMortgage(s.enableMortgage);
+      if (typeof s.jailCollectsRent === "boolean") setJailCollectsRent(s.jailCollectsRent);
+      if (typeof s.enableAuction === "boolean") setEnableAuction(s.enableAuction);
+      if (typeof s.enableMovementCards === "boolean") setEnableMovementCards(s.enableMovementCards);
+    }
+
+    if (typeof normalized.maxPlayers === "number") setMaxPlayers(normalized.maxPlayers);
+    if (normalized.turnDeadline !== null) setTurnDeadline(normalized.turnDeadline);
+
+    if (!alreadyStarted) {
+      const playerCount = normalized.players?.filter((p) => p.hasSeat).length ?? normalized.players?.length ?? 2;
+      addLog(`🎮 Game started with ${playerCount} players! Settings are now locked in.`);
+    }
+  }, [addLog]);
+
+  useEffect(() => {
+    applyGameStartedRef.current = applyGameStarted;
+  }, [applyGameStarted]);
+
   const handleStartGame = () => {
-    if (isGameStarted) return;
-    // A game needs at least MIN_PLAYERS, but NOT the configured max: the cap is a
-    // ceiling and starting with fewer (e.g. 2 of a max of 4) is exactly the point.
+    if (isGameStarted || isStartingGame) return;
+
+    // Multiplayer: only the host may request game start, and transition happens
+    // strictly from the server's authoritative response/broadcast.
+    if (roomId) {
+      if (roomRole !== "host") {
+        addLog("⚠️ Only the host can start the game.");
+        return;
+      }
+      const seated = playersRef.current.filter((p) => p.hasSeat).length;
+      if (seated < 2) {
+        addLog("⚠️ Need at least 2 players to start.");
+        return;
+      }
+      if (!socketRef.current?.connected) {
+        addLog("⚠️ Cannot start game while disconnected from server.");
+        return;
+      }
+      setIsStartingGame(true);
+      socketRef.current.emit(
+        "game:start",
+        {},
+        (res: { ok: boolean; state?: GameStartedPayload; code?: string; error?: string } | null) => {
+          setIsStartingGame(false);
+          if (res && res.ok && res.state) {
+            applyGameStarted(res.state);
+          } else if (res && res.ok === false) {
+            addLog(`⚠️ Cannot start game: ${res.error || res.code || "request refused"}`);
+          }
+        }
+      );
+      return;
+    }
+
+    // Offline / single-device fallback
     const seated = playersRef.current.filter((p) => p.hasSeat || p.name.trim()).length;
     if (seated < 2) {
       addLog("⚠️ Need at least 2 players to start.");
       return;
     }
     setPlayers((prev) => normalizePlayerNames(prev));
+    isGameStartedRef.current = true;
     setIsGameStarted(true);
-    // Clear the displayed clock. The server arms the real one on the first roll
-    // and publishes a `turnDeadline`, which the interval below renders — the
-    // client has no duration of its own to seed it with.
     setTurnDeadline(null);
     addLog(`🎮 Game started with ${seated} players! Settings are now locked in.`);
   };
@@ -1147,9 +1236,14 @@ export default function GameBoard() {
     setIsRolling(false);
     setIsMoving(false);
 
-    // Authoritative game progress flag from server.
+    // Authoritative game progress flag + host/guest role from server.
+    isGameStartedRef.current = next.isGameStarted;
+    setIsStartingGame(false);
     setIsGameStarted(next.isGameStarted);
     setServerGameStarted(next.isGameStarted);
+    if (next.role) {
+      setRoomRole(next.role);
+    }
 
     // Repaint this player's own identity from the server's record.
     // NOTE: we deliberately do NOT open the picker from here any more. Whether
@@ -1223,7 +1317,11 @@ export default function GameBoard() {
     // drift correction for an already-known player, not an identity restore.
     // The one exception is the server's game-started flag, which is a monotonic
     // fact (once true it stays true) and is what the name/colour lock reads.
-    if (restored.isGameStarted === true) setServerGameStarted(true);
+    if (restored.isGameStarted === true) {
+      isGameStartedRef.current = true;
+      setIsGameStarted(true);
+      setServerGameStarted(true);
+    }
   };
 
   // Wipe EVERY trace of the previous session so a new one genuinely starts from
@@ -1267,6 +1365,8 @@ export default function GameBoard() {
     setPropertyMortgaged({});
     setActiveAuction(null);
     setWinner(null);
+    isGameStartedRef.current = false;
+    setIsStartingGame(false);
     setIsGameStarted(false);
     setServerGameStarted(false);
     setIsRolling(false);
@@ -1547,6 +1647,12 @@ export default function GameBoard() {
       setDice([data.dice[0], data.dice[1]]);
       setRollTrigger((value) => value + 1);
       setIsRolling(true);
+    });
+    // Server-authoritative game start broadcast: transitions ALL clients
+    // (host and guests) simultaneously from the lobby/settings screen into the
+    // live match with the exact same initial turn order and locked settings.
+    newSocket.on("game:started", (data: GameStartedPayload) => {
+      applyGameStartedRef.current(data);
     });
     // The server owns turn order. When it advances, repaint the current-player
     // flag from the server's truth so every client agrees on whose turn it is,
@@ -1941,7 +2047,13 @@ export default function GameBoard() {
       if (typeof (data.state as { hasExtraTurn?: boolean })?.hasExtraTurn === "boolean") {
         setHasExtraTurn((data.state as { hasExtraTurn?: boolean }).hasExtraTurn!);
       }
-      if (typeof data.state?.isGameStarted === "boolean") setServerGameStarted(data.state.isGameStarted);
+      if (typeof data.state?.isGameStarted === "boolean") {
+        setServerGameStarted(data.state.isGameStarted);
+        if (data.state.isGameStarted) {
+          isGameStartedRef.current = true;
+          setIsGameStarted(true);
+        }
+      }
       if (typeof data.state?.maxPlayers === "number") setMaxPlayers(data.state.maxPlayers);
       if (typeof data.state?.turnDeadline === "number") setTurnDeadline(data.state.turnDeadline);
       // Persist the server-issued session token keyed by room code so a refresh
@@ -2006,7 +2118,13 @@ export default function GameBoard() {
         if (typeof s.enableAuction === "boolean") setEnableAuction(s.enableAuction);
         if (typeof s.enableMovementCards === "boolean") setEnableMovementCards(s.enableMovementCards);
       }
-      if (typeof data?.isGameStarted === "boolean") setServerGameStarted(data.isGameStarted);
+      if (typeof data?.isGameStarted === "boolean") {
+        setServerGameStarted(data.isGameStarted);
+        if (data.isGameStarted) {
+          isGameStartedRef.current = true;
+          setIsGameStarted(true);
+        }
+      }
       if (typeof data?.turnDeadline === "number") setTurnDeadline(data.turnDeadline);
       const turnId = typeof data?.currentTurnPlayerId === "number" ? data.currentTurnPlayerId : null;
       if (Array.isArray(data?.players)) {
@@ -2023,7 +2141,6 @@ export default function GameBoard() {
       if (typeof (data as { hasExtraTurn?: boolean })?.hasExtraTurn === "boolean") {
         setHasExtraTurn((data as { hasExtraTurn?: boolean }).hasExtraTurn!);
       }
-      if (typeof data?.isGameStarted === "boolean") setServerGameStarted(data.isGameStarted);
 
       // Track OUR colour from the same broadcast: if another client took a
       // colour, or the server rejected ours, `myColor` follows the server.
@@ -3181,19 +3298,25 @@ export default function GameBoard() {
       return;
     }
 
-    // A game needs at least 2 players, and the first ROLL is what actually
-    // starts it — so gate here too, not just on the explicit Start button.
-    const seated = playersRef.current.filter((p) => p.hasSeat || p.name.trim()).length;
-    if (!isGameStarted && seated < 2) {
-      addLog("⚠️ Need at least 2 players to start.");
-      return;
-    }
-
+    // A game needs at least 2 players, and in multiplayer only the host may
+    // open the game. The server confirms and broadcasts `game:started` to all.
     if (!isGameStarted) {
-      setPlayers((prev) => normalizePlayerNames(prev));
-      setIsGameStarted(true);
-      setTurnDeadline(null);
-      addLog(`🎲 Game started! Settings are now locked.`);
+      if (roomId && roomRole !== "host") {
+        addLog("⚠️ Waiting for the host to start the game.");
+        return;
+      }
+      const seated = playersRef.current.filter((p) => (roomId ? p.hasSeat : (p.hasSeat || p.name.trim()))).length;
+      if (seated < 2) {
+        addLog("⚠️ Need at least 2 players to start.");
+        return;
+      }
+      if (!roomId) {
+        setPlayers((prev) => normalizePlayerNames(prev));
+        isGameStartedRef.current = true;
+        setIsGameStarted(true);
+        setTurnDeadline(null);
+        addLog(`🎲 Game started! Settings are now locked.`);
+      }
     }
 
     // ===== THE SERVER ROLLS THE DICE =====
@@ -3403,17 +3526,25 @@ export default function GameBoard() {
   const confirmSkillCard = () => {
     if (!isMyTurn || !selectedCardValue || !hasSkillCard) return;
     if (!isGameStarted) {
+      if (roomId && roomRole !== "host") {
+        addLog("⚠️ Waiting for the host to start the game.");
+        setShowCardSelector(false);
+        return;
+      }
       // Same rule as the explicit Start button and the roll path: the card use
       // would open the game, so a lone player must not be able to start it.
-      const seated = playersRef.current.filter((p) => p.hasSeat || p.name.trim()).length;
+      const seated = playersRef.current.filter((p) => (roomId ? p.hasSeat : (p.hasSeat || p.name.trim()))).length;
       if (seated < 2) {
         addLog("⚠️ Need at least 2 players to start.");
         setShowCardSelector(false);
         return;
       }
-      setPlayers((prev) => normalizePlayerNames(prev));
-      setIsGameStarted(true);
-      addLog(`🃏 Game started! Settings are now locked.`);
+      if (!roomId) {
+        setPlayers((prev) => normalizePlayerNames(prev));
+        isGameStartedRef.current = true;
+        setIsGameStarted(true);
+        addLog(`🃏 Game started! Settings are now locked.`);
+      }
     }
     setHasSkillCard(false);
     setShowCardSelector(false);
@@ -6651,7 +6782,7 @@ export default function GameBoard() {
                   </span>
                 </div>
                 <span className="rounded md:rounded-[0.5vmin] border border-cyan-400/50 bg-cyan-500/15 px-2 py-0.5 md:px-[1vmin] md:py-[0.35vmin] text-[11px] md:text-[1.1vmin] font-extrabold uppercase tracking-[0.14em] text-cyan-200">
-                  Editable
+                  {roomId && roomRole !== "host" ? "Host Only" : "Editable"}
                 </span>
               </div>
 
@@ -6675,7 +6806,8 @@ export default function GameBoard() {
                         <button
                           key={count}
                           onClick={() => handlePlayerCountChange(count)}
-                          className={`flex items-center justify-center min-h-[44px] rounded-lg md:rounded-[0.6vmin] border py-2 md:py-[0.8vmin] text-xs sm:text-sm md:text-[1.35vmin] font-bold transition-colors cursor-pointer active:scale-95 ${isActive
+                          disabled={isGameStarted || (Boolean(roomId) && roomRole !== "host")}
+                          className={`flex items-center justify-center min-h-[44px] rounded-lg md:rounded-[0.6vmin] border py-2 md:py-[0.8vmin] text-xs sm:text-sm md:text-[1.35vmin] font-bold transition-colors cursor-pointer active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 ${isActive
                               ? "border-cyan-400 bg-cyan-600/40 text-white shadow-[0_0_1.6vmin_rgba(34,211,238,0.75),inset_0_0_1vmin_rgba(34,211,238,0.35)]"
                               : "border-cyan-500/25 bg-white/[0.03] text-cyan-100/70 hover:border-cyan-400/70 hover:bg-cyan-500/15 hover:text-white"
                             }`}
@@ -6706,7 +6838,8 @@ export default function GameBoard() {
                       <button
                         key={cash}
                         onClick={() => handleStartingCashChange(cash)}
-                        className={`flex items-center justify-center min-h-[44px] rounded-lg md:rounded-[0.6vmin] border py-2 md:py-[0.9vmin] text-xs sm:text-sm md:text-[1.35vmin] font-bold transition-colors cursor-pointer active:scale-95 ${startingCash === cash
+                        disabled={isGameStarted || (Boolean(roomId) && roomRole !== "host")}
+                        className={`flex items-center justify-center min-h-[44px] rounded-lg md:rounded-[0.6vmin] border py-2 md:py-[0.9vmin] text-xs sm:text-sm md:text-[1.35vmin] font-bold transition-colors cursor-pointer active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 ${startingCash === cash
                             ? "border-cyan-400 bg-cyan-600/40 text-white shadow-[0_0_1.6vmin_rgba(34,211,238,0.75),inset_0_0_1vmin_rgba(34,211,238,0.35)]"
                             : "border-cyan-500/25 bg-white/[0.03] text-cyan-100/70 hover:border-cyan-400/70 hover:bg-cyan-500/15 hover:text-white"
                           }`}
@@ -6736,7 +6869,7 @@ export default function GameBoard() {
                       <div className="flex items-center justify-center gap-2 md:gap-[0.8vmin]">
                         <button
                           onClick={() => handlePassBonusChange(Math.max(0, passStartBonus - 50))}
-                          disabled={isGameStarted || passStartBonus === 0}
+                          disabled={isGameStarted || (Boolean(roomId) && roomRole !== "host") || passStartBonus === 0}
                           className="flex items-center justify-center w-11 h-11 md:w-[3.3vmin] md:h-[3.3vmin] rounded-lg md:rounded-[0.5vmin] border border-cyan-500/30 bg-cyan-500/10 text-xs sm:text-sm md:text-[1.3vmin] font-bold text-cyan-200 transition-colors hover:border-cyan-400 hover:bg-cyan-500/25 hover:text-white active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
                           title="Decrease by $50"
                         >
@@ -6747,7 +6880,7 @@ export default function GameBoard() {
                         </div>
                         <button
                           onClick={() => handlePassBonusChange(passStartBonus + 50)}
-                          disabled={isGameStarted}
+                          disabled={isGameStarted || (Boolean(roomId) && roomRole !== "host")}
                           className="flex items-center justify-center w-11 h-11 md:w-[3.3vmin] md:h-[3.3vmin] rounded-lg md:rounded-[0.5vmin] border border-cyan-500/30 bg-cyan-500/10 text-xs sm:text-sm md:text-[1.3vmin] font-bold text-cyan-200 transition-colors hover:border-cyan-400 hover:bg-cyan-500/25 hover:text-white active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
                           title="Increase by $50"
                         >
@@ -6762,7 +6895,7 @@ export default function GameBoard() {
                       <div className="flex items-center justify-center gap-2 md:gap-[0.8vmin]">
                         <button
                           onClick={() => handleLandBonusChange(Math.max(0, landStartBonus - 50))}
-                          disabled={isGameStarted || landStartBonus === 0}
+                          disabled={isGameStarted || (Boolean(roomId) && roomRole !== "host") || landStartBonus === 0}
                           className="flex items-center justify-center w-11 h-11 md:w-[3.3vmin] md:h-[3.3vmin] rounded-lg md:rounded-[0.5vmin] border border-cyan-500/30 bg-cyan-500/10 text-xs sm:text-sm md:text-[1.3vmin] font-bold text-cyan-200 transition-colors hover:border-cyan-400 hover:bg-cyan-500/25 hover:text-white active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
                           title="Decrease by $50"
                         >
@@ -6773,7 +6906,7 @@ export default function GameBoard() {
                         </div>
                         <button
                           onClick={() => handleLandBonusChange(landStartBonus + 50)}
-                          disabled={isGameStarted}
+                          disabled={isGameStarted || (Boolean(roomId) && roomRole !== "host")}
                           className="flex items-center justify-center w-11 h-11 md:w-[3.3vmin] md:h-[3.3vmin] rounded-lg md:rounded-[0.5vmin] border border-cyan-500/30 bg-cyan-500/10 text-xs sm:text-sm md:text-[1.3vmin] font-bold text-cyan-200 transition-colors hover:border-cyan-400 hover:bg-cyan-500/25 hover:text-white active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
                           title="Increase by $50"
                         >
@@ -6795,7 +6928,7 @@ export default function GameBoard() {
                         <button
                           key={preset.label}
                           onClick={() => handleBonusPresetChange(preset.pass, preset.land)}
-                          disabled={isGameStarted}
+                          disabled={isGameStarted || (Boolean(roomId) && roomRole !== "host")}
                           className={`flex items-center justify-center min-h-[44px] rounded-lg md:rounded-[0.5vmin] border py-1.5 px-1 md:py-[0.55vmin] text-xs sm:text-sm md:text-[1.15vmin] font-semibold transition-colors cursor-pointer active:scale-95 ${isActive
                               ? "border-cyan-400 bg-cyan-600/40 text-white shadow-[0_0_1.6vmin_rgba(34,211,238,0.75),inset_0_0_1vmin_rgba(34,211,238,0.35)]"
                               : "border-cyan-500/25 bg-white/[0.03] text-cyan-100/70 hover:border-cyan-400/70 hover:bg-cyan-500/15 hover:text-white"
@@ -6939,16 +7072,54 @@ export default function GameBoard() {
                 </div>
               </div>
 
-              {/* Start Game Button */}
-              <div className="shrink-0 mt-auto border-t border-cyan-500/25 pt-2 md:pt-[1.1vmin] pr-12 md:pr-0">
-                <button
-                  onClick={handleStartGame}
-                  className="flex w-full items-center justify-center gap-2 md:gap-[0.8vmin] min-h-[48px] rounded-xl md:rounded-[0.8vmin] border border-cyan-300/60 bg-gradient-to-r from-cyan-600 to-teal-600 py-3 md:py-[1.25vmin] text-xs sm:text-sm md:text-[1.4vmin] font-black uppercase tracking-[0.14em] text-white shadow-[0_0_2vmin_rgba(34,211,238,0.55)] transition-all hover:brightness-110 hover:shadow-[0_0_2.8vmin_rgba(34,211,238,0.85)] active:scale-[0.98] cursor-pointer"
-                >
-                  <span className="text-sm md:text-[1.5vmin]">▶</span>
-                  <span>Start Game</span>
-                </button>
-              </div>
+              {/* Start Game Controls (Host-only in multiplayer) */}
+              {(() => {
+                const seated = players.filter((p) => (roomId ? p.hasSeat : (p.hasSeat || p.name.trim()))).length;
+                const startControls = computeStartGameControls({
+                  roomId,
+                  roomRole,
+                  isGameStarted,
+                  seatedCount: seated,
+                  isStarting: isStartingGame,
+                });
+                return (
+                  <div className="shrink-0 mt-auto border-t border-cyan-500/25 pt-2 md:pt-[1.1vmin] pr-12 md:pr-0">
+                    {startControls.isGuest ? (
+                      <div className="flex flex-col gap-1.5">
+                        <div className="rounded-xl md:rounded-[0.8vmin] border border-cyan-500/30 bg-cyan-950/40 px-3 py-2.5 text-center text-xs sm:text-sm md:text-[1.25vmin] font-bold uppercase tracking-wider text-cyan-200">
+                          ⏳ {startControls.waitingMessage}
+                        </div>
+                        <button
+                          type="button"
+                          disabled
+                          className="flex w-full items-center justify-center gap-2 md:gap-[0.8vmin] min-h-[44px] rounded-xl md:rounded-[0.8vmin] border border-white/10 bg-white/5 py-2.5 md:py-[1vmin] text-xs sm:text-sm md:text-[1.3vmin] font-black uppercase tracking-[0.14em] text-gray-400 opacity-50 cursor-not-allowed"
+                          title="Only the host can start the game"
+                        >
+                          <span className="text-sm md:text-[1.4vmin]">🔒</span>
+                          <span>Host Starts Game</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-1">
+                        <button
+                          type="button"
+                          onClick={handleStartGame}
+                          disabled={startControls.isDisabled}
+                          className="flex w-full items-center justify-center gap-2 md:gap-[0.8vmin] min-h-[48px] rounded-xl md:rounded-[0.8vmin] border border-cyan-300/60 bg-gradient-to-r from-cyan-600 to-teal-600 py-3 md:py-[1.25vmin] text-xs sm:text-sm md:text-[1.4vmin] font-black uppercase tracking-[0.14em] text-white shadow-[0_0_2vmin_rgba(34,211,238,0.55)] transition-all hover:brightness-110 hover:shadow-[0_0_2.8vmin_rgba(34,211,238,0.85)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:brightness-100 cursor-pointer"
+                        >
+                          <span className="text-sm md:text-[1.5vmin]">▶</span>
+                          <span>{startControls.buttonLabel}</span>
+                        </button>
+                        {startControls.waitingMessage && (
+                          <p className="text-center text-[11px] md:text-[1.05vmin] font-medium text-cyan-200/75">
+                            {startControls.waitingMessage}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           )}
         </div>

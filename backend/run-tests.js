@@ -85,6 +85,7 @@ const ONLINE_SUITES = [
   'test-bankruptcy-votekick.js',
   'test-turn-synchronization.js',
   'test-game-settings.js',
+  'test-start-game-authority.js',
   'test-doubles-authority.js',
   'test-card-landing-authority.js',
   'test-card-privacy.js',

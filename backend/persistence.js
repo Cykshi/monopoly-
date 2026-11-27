@@ -56,6 +56,7 @@ function serializeRoom(room) {
     // Whether the game has begun. Durable because it gates name/colour editing:
     // losing it on restart would let a mid-game client rename itself.
     isGameStarted: room.isGameStarted === true,
+    startedAt: room.startedAt ?? null,
     // The player ceiling. Durable so a restart keeps a room's capacity cap.
     maxPlayers: room.maxPlayers ?? MAX_PLAYERS_DEFAULT,
     settings: room.settings,

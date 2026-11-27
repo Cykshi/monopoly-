@@ -67,6 +67,9 @@ export interface RestoredPendingAction {
 // (see serializePlayerState() in backend/server.js).
 export interface PlayerRestoreState {
   me?: RestoredPlayer;
+  role?: "host" | "guest";
+  isHost?: boolean;
+  hostPlayerId?: number | null;
   players?: RestoredPlayer[];
   ownedProperties?: RestoredOwnedProperty[];
   ownedPropertyIds?: number[];
@@ -115,6 +118,8 @@ export interface ComputedRestoredState<
   chatMessages: TChat[] | null;
   activeAuction: RestoredAuction | null;
   myPlayerId: number | null;
+  role: "host" | "guest" | null;
+  hostPlayerId: number | null;
   // The server's turn + deadline (null when the payload didn't carry them, i.e.
   // leave the caller's current values untouched).
   currentTurnPlayerId: number | null;
@@ -156,6 +161,13 @@ export function computeRestoredState<
     chatMessages: p.chatMessages ? (p.chatMessages as unknown as TChat[]) : null,
     activeAuction: p.activeAuction ?? null,
     myPlayerId: typeof p.me?.id === "number" ? p.me.id : null,
+    role:
+      p.role === "host" || p.isHost === true
+        ? "host"
+        : p.role === "guest" || p.isHost === false
+          ? "guest"
+          : null,
+    hostPlayerId: typeof p.hostPlayerId === "number" ? p.hostPlayerId : null,
     currentTurnPlayerId: typeof p.currentTurnPlayerId === "number" ? p.currentTurnPlayerId : null,
     turnDeadline: typeof p.turnDeadline === "number" ? p.turnDeadline : null,
     pot: typeof p.pot === "number" ? p.pot : (typeof p.restHousePot === "number" ? p.restHousePot : null),
