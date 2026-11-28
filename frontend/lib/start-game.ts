@@ -92,6 +92,7 @@ export interface GameStartedPayload {
   hostPlayerId?: number | null;
   players?: RestoredPlayer[];
   currentTurnPlayerId?: number | null;
+  startingPlayerId?: number | null;
   turnDeadline?: number | null;
   settings?: RestoredRoomSettings;
   maxPlayers?: number;
@@ -103,6 +104,7 @@ export interface NormalizedStartState {
   isGameStarted: boolean;
   players: RestoredPlayer[] | null;
   currentTurnPlayerId: number | null;
+  startingPlayerId: number | null;
   turnDeadline: number | null;
   settings: RestoredRoomSettings | null;
   maxPlayers: number | null;
@@ -122,6 +124,11 @@ export function extractAuthoritativeStartState(
       ? payload.currentTurnPlayerId
       : null;
 
+  const startingPlayerId =
+    typeof payload.startingPlayerId === "number"
+      ? payload.startingPlayerId
+      : currentTurnPlayerId;
+
   const players =
     Array.isArray(payload.players) && payload.players.length > 0
       ? currentTurnPlayerId !== null
@@ -136,6 +143,7 @@ export function extractAuthoritativeStartState(
     isGameStarted: true,
     players,
     currentTurnPlayerId,
+    startingPlayerId,
     turnDeadline:
       typeof payload.turnDeadline === "number" ? payload.turnDeadline : null,
     settings: payload.settings ?? null,

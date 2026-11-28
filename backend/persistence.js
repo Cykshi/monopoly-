@@ -46,6 +46,7 @@ function serializeRoom(room) {
     propertyHouses: room.propertyHouses,
     propertyMortgaged: room.propertyMortgaged || {},
     currentTurnPlayerId: room.currentTurnPlayerId,
+    startingPlayerId: room.startingPlayerId ?? null,
     turnSeeded: room.turnSeeded,
     // The turn clock, so a restart can resume the SAME turn rather than silently
     // granting a fresh full window (which would let a restart reset the timeout).

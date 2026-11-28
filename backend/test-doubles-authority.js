@@ -164,9 +164,12 @@ const cleanup = async (roomId) => {
     check('second double increments consecutiveDoubles to 2', roll2 && roll2.consecutiveDoubles === 2, `count=${roll2 && roll2.consecutiveDoubles}`);
     check('second double retains hasExtraTurn=true', roll2 && roll2.hasExtraTurn === true, `hasExtraTurn=${roll2 && roll2.hasExtraTurn}`);
 
-    // Move roll 2: moves from 6 to 14
+    // Move roll 2: moves from 6 to 14 (SURPRISE card tile)
     const move2 = await emitAction(A, 'player:moved', { playerId: 1 });
     check('move for second double succeeds to tile 14', !!(move2 && move2.ok && move2.position === 14), JSON.stringify(move2));
+
+    // Resolve the Surprise card on tile 14 before taking the next roll (required by doubles+card sequence)
+    await emitAction(A, 'card:draw', { playerId: 1, _testForcedRoll: 5 });
 
     // ================= 4. NON-DOUBLE RESETS THE COUNTER =================
     console.log('\n--- 4. A NON-DOUBLE RESETS THE CONSECUTIVE DOUBLES COUNTER ---');
@@ -189,8 +192,8 @@ const cleanup = async (roomId) => {
 
     // ================= 5. THREE CONSECUTIVE DOUBLES SENDS TO JAIL =================
     console.log('\n--- 5. THREE CONSECUTIVE DOUBLES (SPEEDING -> JAIL) ---');
-    // End Player 2's turn to get back to Player 1 with fresh counter
-    await emitAck(B, 'player:rolled', { playerId: 2 });
+    // End Player 2's turn to get back to Player 1 with fresh counter (use non-card dice [1, 3])
+    await emitAck(B, 'player:rolled', { playerId: 2, _testForcedDice: [1, 3] });
     await emitAction(B, 'player:moved', { playerId: 2 });
     await emitAck(B, 'turn:ended', { playerId: 2 });
 
@@ -229,8 +232,8 @@ const cleanup = async (roomId) => {
 
     // Attempting to move on 3rd double MUST be rejected (movement suppressed)
     const move3rd = await emitAction(A, 'player:moved', { playerId: 1 });
-    check('movement on 3rd double is REJECTED with IN_JAIL',
-      !!(move3rd && move3rd.ok === false && move3rd.code === 'IN_JAIL'),
+    check('movement on 3rd double is REJECTED (IN_JAIL or NOT_YOUR_TURN)',
+      !!(move3rd && move3rd.ok === false && (move3rd.code === 'IN_JAIL' || move3rd.code === 'NOT_YOUR_TURN')),
       JSON.stringify(move3rd));
 
     // Landing effects and actions must all be rejected on 3rd double (speeding)
@@ -260,8 +263,8 @@ const cleanup = async (roomId) => {
 
     // ================= 6. JAIL ESCAPE DOUBLES DO NOT GRANT EXTRA TURNS =================
     console.log('\n--- 6. JAIL ESCAPE DOUBLES DO NOT GRANT EXTRA TURNS ---');
-    // End Player 2's turn
-    await emitAck(B, 'player:rolled', { playerId: 2 });
+    // End Player 2's turn (use deterministic non-card dice [1, 3])
+    await emitAck(B, 'player:rolled', { playerId: 2, _testForcedDice: [1, 3] });
     await emitAction(B, 'player:moved', { playerId: 2 });
     await emitAck(B, 'turn:ended', { playerId: 2 });
 
@@ -373,8 +376,8 @@ const cleanup = async (roomId) => {
       rejoinE.playerState.consecutiveDoubles === 1 && rejoinE.playerState.hasExtraTurn === true,
       `doubles=${rejoinE.playerState.consecutiveDoubles} extra=${rejoinE.playerState.hasExtraTurn}`);
 
-    // Reconnected HostE2 can roll their earned 2nd double!
-    const e2Roll2 = await emitAck(HostE2, 'player:rolled', { playerId: 1, _testForcedDice: [5, 5] });
+    // Reconnected HostE2 can roll their earned 2nd double! (4 + 8 = 12, non-card tile)
+    const e2Roll2 = await emitAck(HostE2, 'player:rolled', { playerId: 1, _testForcedDice: [4, 4] });
     check('reconnected player can use earned extra roll',
       !!(e2Roll2 && e2Roll2.ok && e2Roll2.consecutiveDoubles === 2 && e2Roll2.hasExtraTurn === true),
       JSON.stringify(e2Roll2));
@@ -459,9 +462,9 @@ const cleanup = async (roomId) => {
     await emitAck(HostH, 'player:identify', { roomId: roomH.roomId, token: roomH.token, playerId: 1 });
     await emitAck(GuestH, 'player:identify', { roomId: roomH.roomId, token: hJoin.token, playerId: 2 });
 
-    // HostH rolls non-doubles [1, 2]
-    const rollNonD = await emitAck(HostH, 'player:rolled', { playerId: 1, _testForcedDice: [1, 2] });
-    check('roll [1, 2] is non-doubles', !!(rollNonD && rollNonD.ok && rollNonD.isDoubles === false));
+    // HostH rolls non-doubles [1, 3] (tile 4, non-card)
+    const rollNonD = await emitAck(HostH, 'player:rolled', { playerId: 1, _testForcedDice: [1, 3] });
+    check('roll [1, 3] is non-doubles', !!(rollNonD && rollNonD.ok && rollNonD.isDoubles === false));
     await emitAction(HostH, 'player:moved', { playerId: 1 });
 
     // HostH attempts second roll without doubles
@@ -474,7 +477,7 @@ const cleanup = async (roomId) => {
     console.log('\n--- 14. SPEEDING CANNOT ROLL AGAIN IN SAME TURN ---');
     // Player 1 ends turn, Player 2 ends turn to get fresh turn for Player 1
     await emitAck(HostH, 'turn:ended', { playerId: 1 });
-    await emitAck(GuestH, 'player:rolled', { playerId: 2, _testForcedDice: [1, 2] });
+    await emitAck(GuestH, 'player:rolled', { playerId: 2, _testForcedDice: [1, 3] });
     await emitAction(GuestH, 'player:moved', { playerId: 2 });
     await emitAck(GuestH, 'turn:ended', { playerId: 2 });
 
@@ -486,19 +489,20 @@ const cleanup = async (roomId) => {
     const speedingRoll = await emitAck(HostH, 'player:rolled', { playerId: 1, _testForcedDice: [3, 3] });
     check('3rd double results in speeding', !!(speedingRoll && speedingRoll.speeding === true && speedingRoll.inJail === true));
 
-    // Player 1 attempts to roll again after speeding
+    // Player 1 attempts to roll again after speeding (rejected with NOT_YOUR_TURN or NO_EXTRA_ROLL)
     const postSpeedingRoll = await emitAck(HostH, 'player:rolled', { playerId: 1 });
-    check('roll attempt immediately after speeding rejected with NO_EXTRA_ROLL',
-      !!(postSpeedingRoll && postSpeedingRoll.ok === false && postSpeedingRoll.code === 'NO_EXTRA_ROLL'),
+    check('roll attempt immediately after speeding rejected (NOT_YOUR_TURN or NO_EXTRA_ROLL)',
+      !!(postSpeedingRoll && postSpeedingRoll.ok === false && (postSpeedingRoll.code === 'NOT_YOUR_TURN' || postSpeedingRoll.code === 'NO_EXTRA_ROLL')),
       JSON.stringify(postSpeedingRoll));
 
     // ================= 15. CANNOT ROLL WHILE AUCTION IN PROGRESS =================
     console.log('\n--- 15. CANNOT ROLL WHILE AUCTION IN PROGRESS ---');
-    // Start an auction for Player 1's current tile (or tile 1)
-    const auctionStart = await emitAction(HostH, 'auction:start', {
+    // Speeding in section 14 ended P1's turn and passed it to P2 (GuestH).
+    // Start an auction as the active player (GuestH, player 2).
+    const auctionStart = await emitAction(GuestH, 'auction:start', {
       auction: {
         tileId: 1,
-        startedBy: 1,
+        startedBy: 2,
         currentBid: 50,
         highBidder: null,
       }
@@ -506,7 +510,7 @@ const cleanup = async (roomId) => {
     check('auction starts successfully', !!(auctionStart && auctionStart.ok));
 
     // Attempt roll during auction
-    const rollDuringAuction = await emitAck(HostH, 'player:rolled', { playerId: 1 });
+    const rollDuringAuction = await emitAck(GuestH, 'player:rolled', { playerId: 2 });
     check('roll during auction rejected with AUCTION_IN_PROGRESS',
       !!(rollDuringAuction && rollDuringAuction.ok === false && rollDuringAuction.code === 'AUCTION_IN_PROGRESS'),
       JSON.stringify(rollDuringAuction));

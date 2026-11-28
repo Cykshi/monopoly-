@@ -260,6 +260,10 @@ async function movePlayerToTile(activeSocket, otherSocket, playerId, otherPlayer
   // =========================================================================
   console.log('\n--- Part 3: Card moves Alice to unowned Airport 1 (Buy/Auction only for Alice) ---');
 
+  // Advance to a fresh turn for Alice so Part 3 is a new turn's card draw (not a duplicate draw on the same landing)
+  await emitAck(A, 'turn:ended', { playerId: 1 });
+  await emitAck(B, 'turn:ended', { playerId: 2 });
+
   let alicePrivate2 = null;
   let bobPrivate2 = null;
   let bobPublic2 = null;

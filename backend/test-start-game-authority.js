@@ -288,10 +288,13 @@ const cleanup = async (roomId) => {
 
   check('host received game:started broadcast', !!(hostEvt && hostEvt.isGameStarted === true));
   check('guest received game:started broadcast simultaneously', !!(guestEvt && guestEvt.isGameStarted === true));
-  check('host and guest received identical turn order & hostPlayerId',
+  const chosenStarter = hostEvt && hostEvt.currentTurnPlayerId;
+  check('host and guest received identical random startingPlayerId, turn order & hostPlayerId',
     hostEvt && guestEvt &&
-    hostEvt.currentTurnPlayerId === 1 &&
-    guestEvt.currentTurnPlayerId === 1 &&
+    (chosenStarter === 1 || chosenStarter === 2) &&
+    hostEvt.startingPlayerId === chosenStarter &&
+    guestEvt.startingPlayerId === chosenStarter &&
+    guestEvt.currentTurnPlayerId === chosenStarter &&
     hostEvt.hostPlayerId === 1 &&
     guestEvt.hostPlayerId === 1 &&
     hostEvt.turnDeadline === guestEvt.turnDeadline &&
@@ -308,12 +311,14 @@ const cleanup = async (roomId) => {
   // Verify frontend authoritative start state extractor for BOTH clients
   const hostUiStart = extractAuthoritativeStartState(hostEvt);
   const guestUiStart = extractAuthoritativeStartState(guestEvt);
-  check('UI (Host & Guest): extractAuthoritativeStartState transitions both to started state',
+  check('UI (Host & Guest): extractAuthoritativeStartState transitions both to started state with same starter',
     !!(hostUiStart && guestUiStart &&
       hostUiStart.isGameStarted === true &&
       guestUiStart.isGameStarted === true &&
-      hostUiStart.currentTurnPlayerId === 1 &&
-      guestUiStart.currentTurnPlayerId === 1 &&
+      hostUiStart.currentTurnPlayerId === chosenStarter &&
+      guestUiStart.currentTurnPlayerId === chosenStarter &&
+      hostUiStart.startingPlayerId === chosenStarter &&
+      guestUiStart.startingPlayerId === chosenStarter &&
       hostUiStart.players.length === 2 &&
       guestUiStart.players.length === 2));
 
@@ -349,22 +354,24 @@ const cleanup = async (roomId) => {
 
   const hostA3 = track(await connect());
   const rejoinHostAfter = await emitAck(hostA3, 'player:rejoin', { roomId, token: tokenHost });
-  check('host rejoin after start preserves isGameStarted=true and role=host',
+  check('host rejoin after start preserves isGameStarted=true, role=host, and startingPlayerId',
     !!(rejoinHostAfter && rejoinHostAfter.ok &&
       rejoinHostAfter.role === 'host' &&
       rejoinHostAfter.isHost === true &&
       rejoinHostAfter.playerState.isGameStarted === true &&
-      rejoinHostAfter.playerState.currentTurnPlayerId === 1 &&
+      rejoinHostAfter.playerState.currentTurnPlayerId === chosenStarter &&
+      rejoinHostAfter.playerState.startingPlayerId === chosenStarter &&
       rejoinHostAfter.playerState.settings.fastMode === true));
 
   const guestB3 = track(await connect());
   const rejoinGuestAfter = await emitAck(guestB3, 'player:rejoin', { roomId, token: tokenGuest });
-  check('guest rejoin after start preserves isGameStarted=true and role=guest',
+  check('guest rejoin after start preserves isGameStarted=true, role=guest, and startingPlayerId',
     !!(rejoinGuestAfter && rejoinGuestAfter.ok &&
       rejoinGuestAfter.role === 'guest' &&
       rejoinGuestAfter.isHost === false &&
       rejoinGuestAfter.playerState.isGameStarted === true &&
-      rejoinGuestAfter.playerState.currentTurnPlayerId === 1 &&
+      rejoinGuestAfter.playerState.currentTurnPlayerId === chosenStarter &&
+      rejoinGuestAfter.playerState.startingPlayerId === chosenStarter &&
       rejoinGuestAfter.playerState.settings.fastMode === true));
 
   const restoredHostAfter = computeRestoredState(rejoinHostAfter.playerState);

@@ -115,6 +115,7 @@ class GameRoom {
     // client simply claiming a seat. isCurrentPlayer on a player record is just
     // a mirrored convenience field for the UI; the server never trusts it.
     this.currentTurnPlayerId = null; // number | null (seeded when the first player joins)
+    this.startingPlayerId = null;    // number | null (authoritative random starting player on game:start)
     this.turnSeeded = false;
     // Server-side turn clock. Armed whenever the turn changes; on expiry the
     // server itself forces the turn forward (see handleTurnTimeout). Kept here so
@@ -155,6 +156,7 @@ class GameRoom {
     // impossible; `seq` bumps on every roll so a stale reference can be spotted.
     this.lastRoll = null;
     this.rollSeq = 0;         // monotonic counter, one per roll issued
+    this.lastCardDrawRollSeq = null; // prevents drawing more than one card per landing rollSeq
     // Grace-period timer: armed when the LAST socket leaves, so a lone player
     // refreshing their own tab can still rejoin. Cleared on any return or when
     // the room is torn down. Kept here so teardown has one place to clear it.
@@ -335,6 +337,34 @@ class GameRoom {
     this.syncTurnFlags();
   }
 
+  // Randomly select the authoritative starting player ONCE on the server when
+  // the host starts the game. Stores startingPlayerId + currentTurnPlayerId
+  // so every connected client and reconnect sees the exact same first player.
+  selectStartingPlayer(forcedPlayerId = null) {
+    const seatedEligible = this.players.filter(
+      (p) => p && !p.isBankrupt && this.tokens.has(p.sessionToken || '')
+    );
+    const eligible = seatedEligible.length > 0
+      ? seatedEligible
+      : this.players.filter((p) => p && !p.isBankrupt);
+    if (!eligible.length) return null;
+
+    let chosen = null;
+    if (Number.isInteger(forcedPlayerId)) {
+      chosen = eligible.find((p) => p.id === forcedPlayerId) || null;
+    }
+    if (!chosen) {
+      const idx = Math.floor(Math.random() * eligible.length);
+      chosen = eligible[idx];
+    }
+
+    this.startingPlayerId = chosen.id;
+    this.currentTurnPlayerId = chosen.id;
+    this.turnSeeded = true;
+    this.syncTurnFlags();
+    return chosen.id;
+  }
+
   // Make sure the turn clock is running. Called once the room actually has an
   // identified player (so we don't start ticking before anyone is in a game).
   // Idempotent: re-arming while a turn is already on the clock is a no-op, so
@@ -386,6 +416,7 @@ class GameRoom {
           : [rollD6(), rollD6()]);
     const resolvedTotal = kind === 'card' ? total : dice[0] + dice[1];
     this.rollSeq += 1;
+    this.lastCardDrawRollSeq = null;
     this.lastRoll = {
       playerId,
       dice,
@@ -464,6 +495,7 @@ class GameRoom {
         this.hasExtraTurn = false;
         this.pendingAction = null;
         this.settledCardLanding = null;
+        this.lastCardDrawRollSeq = null;
         // A roll belongs to the turn it was made in. Moving the turn on retires
         // it, so the outgoing player can no longer spend it and the incoming
         // player cannot spend someone else's. Cleared here — the single place a
@@ -861,6 +893,7 @@ function rehydrateRoom(data) {
   room.pendingAction = data.pendingAction || null;
   room.settledCardLanding = null;
   room.currentTurnPlayerId = data.currentTurnPlayerId ?? null;
+  room.startingPlayerId = data.startingPlayerId ?? null;
   room.turnSeeded = !!data.turnSeeded;
   // Restore the turn clock so a restart resumes the SAME turn window. If the
   // stored deadline has already passed (the process was down longer than the
@@ -1235,6 +1268,7 @@ function serializeRoomState(room, viewerPlayerId = null) {
     // The authoritative turn, so a client can render whose turn it is from the
     // server's truth rather than inferring it from a stale local flag.
     currentTurnPlayerId: room.currentTurnPlayerId,
+    startingPlayerId: room.startingPlayerId ?? null,
     // So a (re)joining client knows whether the roster is still editable — the
     // picker renders read-only once the game has begun.
     isGameStarted: room.isGameStarted === true,
@@ -1307,6 +1341,7 @@ function serializePlayerState(room, player) {
     // The authoritative turn + its deadline, so a rejoining client repaints the
     // correct current player and the correct countdown from server truth.
     currentTurnPlayerId: room.currentTurnPlayerId,
+    startingPlayerId: room.startingPlayerId ?? null,
     turnDeadline: room.turnDeadline,
     trades: myTrades,
     activeAuction: auction,
@@ -2125,7 +2160,7 @@ io.on('connection', (socket) => {
   // Enforces host-only authorization, lobby readiness, settings validity, and
   // single-start idempotency, then broadcasts `game:started` + authoritative
   // room/turn state to EVERY player in the room simultaneously.
-  function startGameForRoom(room, startedByPlayerId) {
+  function startGameForRoom(room, startedByPlayerId, options = {}) {
     if (room.isGameOver) {
       return { ok: false, code: 'GAME_OVER', error: 'This game is already over.' };
     }
@@ -2158,13 +2193,13 @@ io.on('connection', (socket) => {
     room.hasExtraTurn = false;
     room.pendingAction = null;
     room.settledCardLanding = null;
-    room.seedTurn();
-    room.syncTurnFlags();
+    room.lastCardDrawRollSeq = null;
+    room.selectStartingPlayer(options.forcedStartingPlayerId ?? null);
     room.startTurnTimer((r) => handleTurnTimeout(r, io));
     persistRoom(room);
 
     const state = serializeRoomState(room);
-    console.log(`🎮 Room ${room.roomId}: game started by host Player ${startedByPlayerId} (${count} players) — settings & lobby locked`);
+    console.log(`🎮 Room ${room.roomId}: game started by host Player ${startedByPlayerId} (${count} players) — starting player: Player ${room.startingPlayerId} — settings & lobby locked`);
     io.to(room.roomId).emit('game:started', {
       ...state,
       startedBy: startedByPlayerId,
@@ -2172,6 +2207,7 @@ io.on('connection', (socket) => {
     io.to(room.roomId).emit('room:players', state);
     io.to(room.roomId).emit('turn:changed', {
       currentTurnPlayerId: room.currentTurnPlayerId,
+      startingPlayerId: room.startingPlayerId,
       turnDeadline: room.turnDeadline,
       consecutiveDoubles: 0,
       hasExtraTurn: false,
@@ -2192,7 +2228,12 @@ io.on('connection', (socket) => {
       return reject(ack, 'NOT_HOST', 'Only the host can start the game.');
     }
 
-    const result = startGameForRoom(room, player.id);
+    const allowTestForced = process.env.ALLOW_TEST_FORCED_CARD === 'true' || process.env.NODE_ENV === 'test';
+    const forcedStartingPlayerId = (
+      allowTestForced && data && Number.isInteger(data._testStartingPlayerId)
+    ) ? data._testStartingPlayerId : null;
+
+    const result = startGameForRoom(room, player.id, { forcedStartingPlayerId });
     if (!result.ok) {
       return reject(ack, result.code, result.error);
     }
@@ -2386,6 +2427,20 @@ io.on('connection', (socket) => {
     player.position = wrapped;
     room.settledCardLanding = null;
 
+    // If the player landed on a card tile, record a pending card_draw action so
+    // neither an extra doubles roll nor turn:ended can bypass card resolution.
+    const landedOnCard = cards.isCardTile(wrapped);
+    if (landedOnCard) {
+      room.pendingAction = {
+        type: 'card_draw',
+        playerId: player.id,
+        tileId: wrapped,
+        rollSeq: roll.seq,
+      };
+    } else {
+      room.pendingAction = null;
+    }
+
     // ===== SALARY IS CREDITED SERVER-SIDE =====
     // Passing GO pays PASS_START_BONUS, decided here from the server's own board
     // table. The amount is NOT read from the payload: a client that sends
@@ -2437,6 +2492,7 @@ io.on('connection', (socket) => {
         jailTurns: player.jailTurns ?? 0,
         consecutiveDoubles: room.consecutiveDoubles ?? 0,
         hasExtraTurn: room.hasExtraTurn === true,
+        pendingCardDraw: landedOnCard,
         turnDeadline: room.turnDeadline,
       });
     }
@@ -2910,6 +2966,16 @@ io.on('connection', (socket) => {
       return reject(ack, 'NOT_ON_CARD_TILE', `Player is on tile ${currentPos}, not on a card tile.`);
     }
 
+    // Prevent drawing a second card for the exact same landing roll
+    if (
+      room.lastRoll &&
+      room.lastRoll.playerId === player.id &&
+      room.lastCardDrawRollSeq !== null &&
+      room.lastCardDrawRollSeq === room.lastRoll.seq
+    ) {
+      return reject(ack, 'CARD_ALREADY_DRAWN', 'A card has already been drawn for this landing.');
+    }
+
     // Only allow test-forced roll if in test mode
     const allowTestForced = process.env.ALLOW_TEST_FORCED_CARD === 'true' || process.env.NODE_ENV === 'test';
     const forcedRoll = (allowTestForced && Number.isInteger(data._testForcedRoll)) ? data._testForcedRoll : null;
@@ -2923,6 +2989,12 @@ io.on('connection', (socket) => {
       return reject(ack, outcome?.code || 'CARD_ERROR', outcome?.error || 'Failed to resolve card.');
     }
 
+    room.lastCardDrawRollSeq = room.lastRoll ? room.lastRoll.seq : null;
+    if (room.pendingAction && room.pendingAction.type === 'card_draw' && room.pendingAction.playerId === player.id) {
+      room.pendingAction = null;
+    }
+
+    let nextTurnPlayerIdAfterCard = room.currentTurnPlayerId;
     if (player.inJail) {
       player.position = board.JAIL_TILE_ID;
       player.jailTurns = 0;
@@ -2932,8 +3004,8 @@ io.on('connection', (socket) => {
       room.settledCardLanding = null;
       room.clearRoll();
       persistRoom(room);
-      const nextId = room.beginTurn(io);
-      console.log(`🔒 Room ${roomId}: Player ${player.id} sent to JAIL by card — turn ended, now Player ${nextId}'s turn`);
+      nextTurnPlayerIdAfterCard = room.beginTurn(io);
+      console.log(`🔒 Room ${roomId}: Player ${player.id} sent to JAIL by card — turn ended, now Player ${nextTurnPlayerIdAfterCard}'s turn`);
     } else if (outcome.position !== outcome.fromPosition) {
       const rentMultiplier = outcome.card && Number.isFinite(outcome.card.rentMultiplier)
         ? outcome.card.rentMultiplier
@@ -2951,6 +3023,13 @@ io.on('connection', (socket) => {
           tileId: outcome.position,
           actionId: data.actionId,
         };
+      } else if (landingEffect && landingEffect.type === 'unowned_property') {
+        room.settledCardLanding = null;
+        room.pendingAction = {
+          type: 'buy_property',
+          playerId: player.id,
+          tileId: outcome.position,
+        };
       } else {
         room.settledCardLanding = null;
       }
@@ -2966,6 +3045,7 @@ io.on('connection', (socket) => {
       ...outcome,
       consecutiveDoubles: room.consecutiveDoubles ?? 0,
       hasExtraTurn: room.hasExtraTurn === true,
+      currentTurnPlayerId: nextTurnPlayerIdAfterCard,
       actionId: data.actionId,
     };
 
@@ -3044,6 +3124,11 @@ io.on('connection', (socket) => {
       return reject(ack, 'AUCTION_IN_PROGRESS', 'An auction is currently in progress.');
     }
 
+    // A pending card draw MUST be resolved before rolling again (e.g., on doubles).
+    if (room.pendingAction && room.pendingAction.type === 'card_draw' && room.pendingAction.playerId === rollerId) {
+      return reject(ack, 'CARD_PENDING', 'Resolve your card action before rolling again.');
+    }
+
     // ===== ONE ROLL PER TURN (EXCEPT AUTHORIZED DOUBLES) =====
     // An unspent roll already belonging to this player means they are asking to
     // roll again before using the first one — a reroll. Refused.
@@ -3076,7 +3161,7 @@ io.on('connection', (socket) => {
         room.clearRoll();
         return reject(ack, 'NOT_HOST', 'Only the host can start the game.');
       }
-      const startResult = startGameForRoom(room, rollerId);
+      const startResult = startGameForRoom(room, rollerId, { forcedStartingPlayerId: rollerId });
       if (!startResult.ok) {
         // The game never started, so the roll we just made must not linger: a
         // refused roll must not be spendable later.
@@ -3328,24 +3413,13 @@ io.on('connection', (socket) => {
       return reject(ack, 'AUCTION_IN_PROGRESS', 'An auction is currently in progress.');
     }
 
-    const { actor, error } = requireActor(room, ack);
-    if (error) return error;
-
-    if (room.currentTurnPlayerId !== actor.id) {
-      if (typeof ack === 'function') {
-        return ack({
-          ok: true,
-          currentTurnPlayerId: room.currentTurnPlayerId,
-          turnDeadline: room.turnDeadline,
-          consecutiveDoubles: 0,
-          hasExtraTurn: false,
-        });
-      }
-      return;
-    }
-
     const gateError = turnGate(room, ack, data && data.playerId);
     if (gateError) return gateError;
+
+    // Pending card draw must be resolved before ending the turn
+    if (room.pendingAction && room.pendingAction.type === 'card_draw' && room.pendingAction.playerId === room.currentTurnPlayerId) {
+      return reject(ack, 'CARD_PENDING', 'Resolve your card action before ending your turn.');
+    }
 
     // Mandatory property decision under auction rule must resolve before ending turn
     if (room.pendingAction && room.pendingAction.type === 'buy_property' && room.pendingAction.playerId === room.currentTurnPlayerId && room.settings && room.settings.enableAuction) {
@@ -3853,10 +3927,6 @@ io.on('connection', (socket) => {
       return reject(ack, 'NOT_IN_JAIL', `Player ${actor.id} is not in jail.`);
     }
 
-    if (room.lastRoll && room.lastRoll.playerId === actor.id) {
-      return reject(ack, 'ALREADY_ROLLED', 'You cannot pay bail after attempting to roll this turn.');
-    }
-
     const bailCost = board.JAIL_BAIL_COST || 100;
     const currentMoney = Number.isFinite(actor.money) ? actor.money : 0;
     if (currentMoney < bailCost) {
@@ -3919,10 +3989,6 @@ io.on('connection', (socket) => {
 
     if (!actor.inJail) {
       return reject(ack, 'NOT_IN_JAIL', `Player ${actor.id} is not in jail.`);
-    }
-
-    if (room.lastRoll && room.lastRoll.playerId === actor.id) {
-      return reject(ack, 'ALREADY_ROLLED', 'You cannot pay bail after attempting to roll this turn.');
     }
 
     const cardsCount = Number.isInteger(actor.jailCards) ? actor.jailCards : 0;

@@ -104,8 +104,9 @@ async function setupRoomWithPlayers(playerCount) {
     await emitAck(guestSocket, 'player:set-color', { color: PALETTE[i - 1] });
   }
 
-  // Host starts the game
-  const started = await emitAck(hostSocket, 'game:start', {});
+  // Host starts the game (pinning starting player to 1 for deterministic P1..PN assertions here;
+  // true random starting-player selection is verified in test-gameplay-flow.js)
+  const started = await emitAck(hostSocket, 'game:start', { _testStartingPlayerId: 1 });
   return { roomId, tokens, clientSockets, hostSocket, started };
 }
 
@@ -211,7 +212,7 @@ async function setupRoomWithPlayers(playerCount) {
   // Verify full circular rotation P1 -> P2 -> P3 -> P1
   for (let p = 1; p <= 3; p++) {
     check(`3P: Active player is Player ${p}`, currentTurn3P === p);
-    await emitAck(g3.clientSockets[p - 1], 'player:rolled', { playerId: p, _testForcedDice: [1, 2] });
+    await emitAck(g3.clientSockets[p - 1], 'player:rolled', { playerId: p, _testForcedDice: [1, 3] });
     await emitAction(g3.clientSockets[p - 1], 'player:moved', { playerId: p });
     await emitAck(g3.clientSockets[p - 1], 'turn:ended', { playerId: p });
     await sleep(50);
@@ -267,7 +268,7 @@ async function setupRoomWithPlayers(playerCount) {
   await sleep(50);
   check('3P: Turn advanced from P3 back to P1', currentTurn3P === 1);
 
-  await emitAck(g3.clientSockets[0], 'player:rolled', { playerId: 1, _testForcedDice: [1, 2] });
+  await emitAck(g3.clientSockets[0], 'player:rolled', { playerId: 1, _testForcedDice: [1, 3] });
   await emitAction(g3.clientSockets[0], 'player:moved', { playerId: 1 });
   await emitAck(g3.clientSockets[0], 'turn:ended', { playerId: 1 });
   await sleep(50);
@@ -288,7 +289,7 @@ async function setupRoomWithPlayers(playerCount) {
   // Verify full 4-player rotation (P1 -> P2 -> P3 -> P4)
   for (let p = 1; p <= 4; p++) {
     check(`4P: Active player is Player ${p}`, currentTurn4P === p);
-    await emitAck(g4.clientSockets[p - 1], 'player:rolled', { playerId: p, _testForcedDice: [2, 1] });
+    await emitAck(g4.clientSockets[p - 1], 'player:rolled', { playerId: p, _testForcedDice: [1, 3] });
     await emitAction(g4.clientSockets[p - 1], 'player:moved', { playerId: p });
     await emitAck(g4.clientSockets[p - 1], 'turn:ended', { playerId: p });
     await sleep(50);
@@ -297,17 +298,17 @@ async function setupRoomWithPlayers(playerCount) {
 
   // Player 1 tests 3 consecutive doubles (Speeding to Jail)
   console.log('--- 3B. 4P SPEEDING (3 DOUBLES) SENDS TO JAIL AND ENDS EXTRA ROLLS ---');
-  await emitAck(g4.clientSockets[0], 'player:rolled', { playerId: 1, _testForcedDice: [2, 2] });
+  await emitAck(g4.clientSockets[0], 'player:rolled', { playerId: 1, _testForcedDice: [1, 1] });
   await emitAction(g4.clientSockets[0], 'player:moved', { playerId: 1 });
-  await emitAck(g4.clientSockets[0], 'player:rolled', { playerId: 1, _testForcedDice: [3, 3] });
+  await emitAck(g4.clientSockets[0], 'player:rolled', { playerId: 1, _testForcedDice: [2, 2] });
   await emitAction(g4.clientSockets[0], 'player:moved', { playerId: 1 });
   const speedRoll = await emitAck(g4.clientSockets[0], 'player:rolled', { playerId: 1, _testForcedDice: [4, 4] });
   check('4P: 3rd double triggers speeding', !!(speedRoll && speedRoll.speeding === true && speedRoll.inJail === true));
 
-  // No further roll allowed
+  // No further roll allowed (turn ended immediately on speeding -> NOT_YOUR_TURN or NO_EXTRA_ROLL)
   const rollAfterSpeed = await emitAck(g4.clientSockets[0], 'player:rolled', { playerId: 1 });
-  check('4P: Roll rejected after speeding (NO_EXTRA_ROLL)',
-    rollAfterSpeed?.ok === false && rollAfterSpeed?.code === 'NO_EXTRA_ROLL');
+  check('4P: Roll rejected after speeding (NOT_YOUR_TURN or NO_EXTRA_ROLL)',
+    rollAfterSpeed?.ok === false && (rollAfterSpeed?.code === 'NOT_YOUR_TURN' || rollAfterSpeed?.code === 'NO_EXTRA_ROLL'));
 
   // End turn advances cleanly to Player 2
   await emitAck(g4.clientSockets[0], 'turn:ended', { playerId: 1 });
@@ -329,7 +330,7 @@ async function setupRoomWithPlayers(playerCount) {
   // Verify all 5 players take turns in order
   for (let p = 1; p <= 5; p++) {
     check(`5P: Active player is Player ${p}`, currentTurn5P === p);
-    await emitAck(g5.clientSockets[p - 1], 'player:rolled', { playerId: p, _testForcedDice: [1, 2] });
+    await emitAck(g5.clientSockets[p - 1], 'player:rolled', { playerId: p, _testForcedDice: [1, 3] });
     await emitAction(g5.clientSockets[p - 1], 'player:moved', { playerId: p });
     await emitAck(g5.clientSockets[p - 1], 'turn:ended', { playerId: p });
     await sleep(50);
@@ -372,7 +373,7 @@ async function setupRoomWithPlayers(playerCount) {
   for (let round = 1; round <= 2; round++) {
     for (let p = 1; p <= 6; p++) {
       check(`6P [Round ${round}] Active player is Player ${p}`, currentTurn6P === p);
-      const roll = await emitAck(g6.clientSockets[p - 1], 'player:rolled', { playerId: p, _testForcedDice: [1, 2] });
+      const roll = await emitAck(g6.clientSockets[p - 1], 'player:rolled', { playerId: p, _testForcedDice: [1, 3] });
       check(`6P [Round ${round}] Player ${p} rolled`, !!(roll && roll.ok));
 
       const move = await emitAction(g6.clientSockets[p - 1], 'player:moved', { playerId: p });

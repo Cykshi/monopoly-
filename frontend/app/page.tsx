@@ -632,6 +632,11 @@ export default function GameBoard() {
   // from server-targeted `card:details` for `myPlayerId`, never from `card:drawn`).
   const [privateCardModal, setPrivateCardModal] = useState<PrivateCardModalState | null>(null);
   const [showPrivateCardPopup, setShowPrivateCardPopup] = useState(false);
+  // True while a player:moved ack or card:draw resolution is in-flight so
+  // doubles extra-roll prompts NEVER appear before card resolution completes.
+  const [pendingMoveAck, setPendingMoveAck] = useState(false);
+  const [pendingCardDraw, setPendingCardDraw] = useState(false);
+  const isRollingRef = useRef(false);
   const [specialModal, setSpecialModal] = useState<"treasure" | "surprise" | "tax" | "resthouse" | null>(null);
   const [propertyHouses, setPropertyHouses] = useState<Record<number, number>>(INITIAL_HOUSES);
   const [propertyOwnership, setPropertyOwnership] = useState<Record<number, number>>(PROPERTY_OWNERSHIP);
@@ -880,7 +885,16 @@ export default function GameBoard() {
 
     if (!alreadyStarted) {
       const playerCount = normalized.players?.filter((p) => p.hasSeat).length ?? normalized.players?.length ?? 2;
-      addLog(`🎮 Game started with ${playerCount} players! Settings are now locked in.`);
+      const starterId = normalized.startingPlayerId ?? normalized.currentTurnPlayerId;
+      const starterName =
+        normalized.players?.find((p) => p.id === starterId)?.name ||
+        playersRef.current.find((p) => p.id === starterId)?.name ||
+        (starterId ? `Player ${starterId}` : null);
+      addLog(
+        starterName
+          ? `🎮 Game started with ${playerCount} players! ${starterName} goes first.`
+          : `🎮 Game started with ${playerCount} players! Settings are now locked in.`
+      );
     }
   }, [addLog]);
 
@@ -1591,7 +1605,10 @@ export default function GameBoard() {
           )
         );
         setIsRolling(false);
+        isRollingRef.current = false;
         setIsMoving(false);
+        setPendingMoveAck(false);
+        setPendingCardDraw(false);
         setHasExtraTurn(false);
         setConsecutiveDoubles(0);
         pendingRollPlayerIdRef.current = null;
@@ -1608,6 +1625,7 @@ export default function GameBoard() {
       pendingRollRemoteRef.current = true;
       setDice([data.dice[0], data.dice[1]]);
       setRollTrigger((value) => value + 1);
+      isRollingRef.current = true;
       setIsRolling(true);
     });
     // Server-authoritative game start broadcast: transitions ALL clients
@@ -1630,8 +1648,11 @@ export default function GameBoard() {
       if (typeof data?.currentTurnPlayerId !== "number") return;
 
       setGamePhase("YOUR TURN");
+      isRollingRef.current = false;
       setIsRolling(false);
       setIsMoving(false);
+      setPendingMoveAck(false);
+      setPendingCardDraw(false);
       setPrivateCardModal(null);
       setShowPrivateCardPopup(false);
       if (data.currentTurnPlayerId !== myPlayerIdRef.current) {
@@ -2530,6 +2551,11 @@ export default function GameBoard() {
       : playersRef.current.find((p) => p.isCurrentPlayer);
     if (!player) return;
 
+    if (moveTimeoutRef.current !== null) {
+      window.clearTimeout(moveTimeoutRef.current);
+      moveTimeoutRef.current = null;
+    }
+
     setIsMoving(true);
     setGamePhase("MOVING...");
     setPlayers((prev) => prev.map((p) => (p.id === player.id ? { ...p, mood: "flat" } : p)));
@@ -2548,10 +2574,11 @@ export default function GameBoard() {
         // card draws / purchase modals on peers' screens.
         const isOnline = Boolean(socketRef.current?.connected && socketRoomRef.current);
         if (broadcast && isOnline) {
+          setPendingMoveAck(true);
           socketRef.current?.emit(
             "player:moved",
             { playerId: player.id, actionId: newActionId() },
-            (res: { ok: boolean; position?: number; from?: number; money?: number; passedGo?: boolean; code?: string; error?: string; inJail?: boolean; jailTurns?: number; consecutiveDoubles?: number; hasExtraTurn?: boolean } | null) => {
+            (res: { ok: boolean; position?: number; from?: number; money?: number; passedGo?: boolean; code?: string; error?: string; inJail?: boolean; jailTurns?: number; consecutiveDoubles?: number; hasExtraTurn?: boolean; pendingCardDraw?: boolean } | null) => {
               // Adopt the server's computed destination. The local walk is only
               // an animation; this is where the token actually is.
               if (res && res.ok && typeof res.position === "number") {
@@ -2578,10 +2605,19 @@ export default function GameBoard() {
                   })
                 ) {
                   const landedTile = BOARD_TILES[res.position] ?? BOARD_TILES[currentPos];
+                  if (res.pendingCardDraw || landedTile?.type === "card") {
+                    setPendingCardDraw(true);
+                  }
+                  setPendingMoveAck(false);
                   if (landedTile) handleLanding(landedTile, player.id, true);
+                } else {
+                  setPendingMoveAck(false);
                 }
-              } else if (res && res.ok === false) {
-                addLog(`⚠️ Move refused: ${res.error || res.code || "unknown reason"}`);
+              } else {
+                setPendingMoveAck(false);
+                if (res && res.ok === false) {
+                  addLog(`⚠️ Move refused: ${res.error || res.code || "unknown reason"}`);
+                }
               }
             }
           );
@@ -2875,6 +2911,7 @@ export default function GameBoard() {
     // drawing player receiving the server's targeted `card:details` event.
     // Peers receiving `card:drawn` NEVER mutate privateCardModal or activeModal.
     if (resolution.isPrivateForMe) {
+      setPendingCardDraw(false);
       const isJail = typeof data.inJail === "boolean" ? data.inJail : data.card?.movementType === "jail";
       if (isJail) {
         setHasExtraTurn(false);
@@ -2909,6 +2946,7 @@ export default function GameBoard() {
       if (!broadcast || playerId !== myPlayerIdRef.current) {
         return;
       }
+      setPendingCardDraw(true);
       const actionId = newActionId();
       socketRef.current?.emit(
         "card:draw",
@@ -2916,8 +2954,11 @@ export default function GameBoard() {
         (res: CardDrawnEvent | null) => {
           if (res && res.ok) {
             applyServerCardOutcome(res, "card:details");
-          } else if (res && res.ok === false) {
-            addLog(`⚠️ Card draw refused: ${res.error || res.code || "unknown reason"}`);
+          } else {
+            setPendingCardDraw(false);
+            if (res && res.ok === false) {
+              addLog(`⚠️ Card draw refused: ${res.error || res.code || "unknown reason"}`);
+            }
           }
         }
       );
@@ -3248,8 +3289,8 @@ export default function GameBoard() {
   };
 
   const rollDice = () => {
-    if (!isMyTurn || isRolling || isMoving || winner) return;
-    if (activeModal || privateCardModal || activeAuction) return;
+    if (!isMyTurn || isRolling || isRollingRef.current || isMoving || winner) return;
+    if (activeModal || privateCardModal || showPrivateCardPopup || pendingCardDraw || pendingMoveAck || activeAuction) return;
     if (gamePhase !== "YOUR TURN" && !(gamePhase === "ACTION" && hasExtraTurn)) return;
     if (currentPlayer?.isResting && restHouseMode === "rest") {
       addLog(`${currentPlayer.name} is resting and cannot play this turn.`);
@@ -3287,6 +3328,7 @@ export default function GameBoard() {
     const roller = myPlayer;
     if (!roller || roller.id !== currentPlayer?.id) return;
 
+    isRollingRef.current = true;
     setIsRolling(true);
     setGamePhase("ROLLING...");
     pendingRollPlayerIdRef.current = roller.id;
@@ -3299,6 +3341,7 @@ export default function GameBoard() {
         if (!res || !res.ok || !Array.isArray(res.dice)) {
           // The server refused the roll (not our turn, already rolled, etc.).
           // Unwind the optimistic UI so the player is not stuck in "Rolling...".
+          isRollingRef.current = false;
           setIsRolling(false);
           setGamePhase("YOUR TURN");
           pendingRollPlayerIdRef.current = null;
@@ -3315,6 +3358,7 @@ export default function GameBoard() {
               p.id === roller.id ? { ...p, position: 10, inJail: true, jailTurns: 0, mood: "flat" } : p
             )
           );
+          isRollingRef.current = false;
           setIsRolling(false);
           setIsMoving(false);
           setHasExtraTurn(false);
@@ -3376,7 +3420,7 @@ export default function GameBoard() {
     }
 
     if (isDoubles) {
-      addLog(`Rolled ${total} (${first} + ${second}) — doubles! Extra roll granted.`);
+      addLog(`Rolled ${total} (${first} + ${second}) — doubles!`);
     } else {
       addLog(`Rolled ${total} (${first} + ${second})`);
     }
@@ -3384,7 +3428,8 @@ export default function GameBoard() {
   };
 
   const handleDiceSettled = () => {
-    if (!isRolling) return;
+    if (!isRollingRef.current) return;
+    isRollingRef.current = false;
 
     const [first, second] = dice;
     const playerId = pendingRollPlayerIdRef.current ?? playersRef.current.find((p) => p.isCurrentPlayer)?.id;
@@ -5102,7 +5147,7 @@ export default function GameBoard() {
                 hasWinner: Boolean(winner),
                 hasExtraTurn,
                 consecutiveDoubles,
-                hasPendingDecision: Boolean(activeModal || privateCardModal || activeAuction),
+                hasPendingDecision: Boolean(activeModal || privateCardModal || showPrivateCardPopup || pendingCardDraw || pendingMoveAck || activeAuction),
               });
               return (
                 <>

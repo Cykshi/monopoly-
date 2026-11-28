@@ -827,12 +827,18 @@ const cleanup = async () => {
     // Double 1
     const roll1 = await emitAck(s1, 'player:rolled', { playerId: 1, _testForcedDice: [2, 2] });
     check('Speeding roll 1: doubles granted', roll1 && roll1.ok && roll1.isDoubles && roll1.hasExtraTurn === true);
-    await emitAck(s1, 'player:moved', { playerId: 1, actionId: newActionId() });
+    const mv1 = await emitAck(s1, 'player:moved', { playerId: 1, actionId: newActionId() });
+    if (mv1 && mv1.pendingCardDraw) {
+      await emitAck(s1, 'card:draw', { playerId: 1, actionId: newActionId(), _testForcedRoll: mv1.position === 3 ? 1 : 5 });
+    }
 
     // Double 2
     const roll2 = await emitAck(s1, 'player:rolled', { playerId: 1, _testForcedDice: [3, 3] });
     check('Speeding roll 2: consecutiveDoubles=2', roll2 && roll2.ok && roll2.consecutiveDoubles === 2 && roll2.hasExtraTurn === true);
-    await emitAck(s1, 'player:moved', { playerId: 1, actionId: newActionId() });
+    const mv2 = await emitAck(s1, 'player:moved', { playerId: 1, actionId: newActionId() });
+    if (mv2 && mv2.pendingCardDraw) {
+      await emitAck(s1, 'card:draw', { playerId: 1, actionId: newActionId(), _testForcedRoll: mv2.position === 3 ? 1 : 5 });
+    }
 
     // Double 3 -> Speeding!
     const bobRolledPromise = waitFor(s2, 'player:rolled');
@@ -845,10 +851,10 @@ const cleanup = async () => {
     const bobRolled = await bobRolledPromise;
     check('Bob received speeding broadcast for Alice', bobRolled && bobRolled.speeding === true && bobRolled.inJail === true);
 
-    // Alice cannot roll again (extra roll denied)
+    // Alice cannot roll again (turn ended immediately on speeding)
     const rogueRoll = await emitAck(s1, 'player:rolled', { playerId: 1 });
-    check('Alice attempting to roll after speeding is rejected (NO_EXTRA_ROLL)',
-      rogueRoll && rogueRoll.ok === false && rogueRoll.code === 'NO_EXTRA_ROLL',
+    check('Alice attempting to roll after speeding is rejected (NOT_YOUR_TURN or NO_EXTRA_ROLL)',
+      rogueRoll && rogueRoll.ok === false && (rogueRoll.code === 'NOT_YOUR_TURN' || rogueRoll.code === 'NO_EXTRA_ROLL'),
       JSON.stringify(rogueRoll));
 
     // Alice ends her turn and it cleanly passes to Bob

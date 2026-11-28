@@ -197,6 +197,38 @@ const activeGameOver = computeTurnControls({
 });
 check('active player cannot roll if game has a winner', activeGameOver.canRoll === false);
 
+// Doubles + pending card decision: extra-roll prompt MUST NOT show before card resolves
+const pendingCardWithDoubles = computeTurnControls({
+  isMyTurn: true,
+  gamePhase: 'ACTION',
+  isRolling: false,
+  isMoving: false,
+  hasExtraTurn: true,
+  consecutiveDoubles: 1,
+  hasPendingDecision: true,
+});
+
+check('doubles + pending card: Roll Again button is HIDDEN until card resolves',
+  pendingCardWithDoubles.showRollButton === false && pendingCardWithDoubles.canRoll === false);
+
+check('doubles + pending card: badge does NOT prematurely prompt DOUBLES! ROLL AGAIN',
+  !pendingCardWithDoubles.badgeText.includes('ROLL AGAIN'));
+
+const resolvedCardWithDoubles = computeTurnControls({
+  isMyTurn: true,
+  gamePhase: 'ACTION',
+  isRolling: false,
+  isMoving: false,
+  hasExtraTurn: true,
+  consecutiveDoubles: 1,
+  hasPendingDecision: false,
+});
+
+check('doubles AFTER card resolves: Roll Again button appears and is enabled',
+  resolvedCardWithDoubles.showRollButton === true &&
+  resolvedCardWithDoubles.canRoll === true &&
+  resolvedCardWithDoubles.badgeText === 'DOUBLES x1! ROLL AGAIN');
+
 
 // ================= 4. MULTIPLAYER TWO-CLIENT LIFECYCLE SIMULATION =================
 console.log('\n--- 4. TWO-CLIENT LIFECYCLE: HYDRATION -> TURN CHANGE -> RECONNECT ---');
