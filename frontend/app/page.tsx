@@ -464,7 +464,9 @@ function BidButton({
           : "border-violet-400/80 bg-gradient-to-br from-violet-600 via-indigo-600 to-purple-700 text-white shadow-[0_0_1.6vmin_rgba(139,92,246,0.55)] hover:scale-[1.04] hover:brightness-110 active:scale-95"
       }`}
     >
-      <span className="text-sm sm:text-base md:text-[1.8vmin] font-black leading-tight">+${increment}</span>
+      <span className="text-sm sm:text-base md:text-[1.8vmin] font-black leading-tight">
+        {increment === 0 ? `Bid $${resultingBid}` : `+$${increment}`}
+      </span>
       <span className="mt-0.5 md:mt-[0.2vmin] font-mono text-xs md:text-[1.35vmin] font-bold text-indigo-200 leading-none">
         (${resultingBid.toLocaleString()})
       </span>
@@ -637,6 +639,13 @@ export default function GameBoard() {
   // doubles extra-roll prompts NEVER appear before card resolution completes.
   const [pendingMoveAck, setPendingMoveAck] = useState(false);
   const [pendingCardDraw, setPendingCardDraw] = useState(false);
+  const [pendingRentDebt, setPendingRentDebt] = useState<{
+    ownerId: number;
+    ownerName: string;
+    tileId: number;
+    tileName: string;
+    owed: number;
+  } | null>(null);
   const isRollingRef = useRef(false);
   const isMovingRef = useRef(false);
   const [specialModal, setSpecialModal] = useState<"treasure" | "surprise" | "tax" | "resthouse" | null>(null);
@@ -1373,6 +1382,7 @@ export default function GameBoard() {
     setSelectedCardValue(null);
     setPendingMoveAck(false);
     setPendingCardDraw(false);
+    setPendingRentDebt(null);
     setLobbyError(null);
     setLobbyBusy(false);
     setWinner(null);
@@ -1657,6 +1667,7 @@ export default function GameBoard() {
         setIsMoving(false);
         setPendingMoveAck(false);
         setPendingCardDraw(false);
+        setPendingRentDebt(null);
         setHasExtraTurn(false);
         setConsecutiveDoubles(0);
         pendingRollPlayerIdRef.current = null;
@@ -1724,6 +1735,7 @@ export default function GameBoard() {
         setIsMoving(false);
         setPendingMoveAck(false);
         setPendingCardDraw(false);
+        setPendingRentDebt(null);
         setPrivateCardModal(null);
         setShowPrivateCardPopup(false);
       }
@@ -3375,11 +3387,19 @@ export default function GameBoard() {
             },
             (res: { ok: boolean; code?: string; owed?: number; shortfall?: number; isBankrupt?: boolean; paid?: number; amount?: number; payerMoney?: number; ownerMoney?: number; propertyOwnership?: Record<number, number>; error?: string } | null) => {
               if (res && res.ok === false && res.code === "INSUFFICIENT_FUNDS_LIQUIDATE") {
+                setPendingRentDebt({
+                  ownerId,
+                  ownerName: owner?.name || `Player ${ownerId}`,
+                  tileId: tile.id,
+                  tileName: tile.name,
+                  owed: res.owed ?? rent,
+                });
                 addLog(
                   `⚠️ You owe $${res.owed ?? rent} rent to ${owner?.name} (short by $${res.shortfall ?? Math.max(0, rent - player.money)}). Sell houses or mortgage properties to raise cash!`
                 );
                 return;
               }
+              setPendingRentDebt(null);
               if (res && res.ok && res.isBankrupt) {
                 declareBankruptcy(playerId, ownerId);
               }
@@ -3805,8 +3825,45 @@ export default function GameBoard() {
     animateMovement(selectedCardValue);
   };
 
+  const handlePayPendingRent = (forceBankrupt = false) => {
+    if (!pendingRentDebt || !currentPlayer) return;
+    const { ownerId, ownerName, tileId, tileName, owed } = pendingRentDebt;
+    if (socketRef.current?.connected && roomId) {
+      socketRef.current.emit(
+        "rent:paid",
+        {
+          payerId: currentPlayer.id,
+          ownerId,
+          tileId,
+          allowLiquidation: !forceBankrupt,
+          actionId: newActionId(),
+        },
+        (res: { ok: boolean; code?: string; owed?: number; shortfall?: number; isBankrupt?: boolean; payerMoney?: number; ownerMoney?: number; error?: string } | null) => {
+          if (res && res.ok === false && res.code === "INSUFFICIENT_FUNDS_LIQUIDATE") {
+            addLog(`⚠️ Still short by $${res.shortfall ?? 0} for $${res.owed ?? owed} rent. Sell/mortgage more assets or declare bankruptcy.`);
+            return;
+          }
+          if (res && res.ok) {
+            setPendingRentDebt(null);
+            if (res.isBankrupt) {
+              declareBankruptcy(currentPlayer.id, ownerId);
+            } else {
+              addLog(`${currentPlayer.name} paid -$${owed} rent to ${ownerName} (+$${owed}) on ${tileName}.`);
+            }
+          } else if (res && res.ok === false) {
+            addLog(`⚠️ Could not settle rent: ${res.error || "Unknown error."}`);
+          }
+        }
+      );
+    }
+  };
+
   const endTurn = () => {
     if (!isMyTurn || winner || activeAuction || activeModal || privateCardModal) return;
+    if (pendingRentDebt) {
+      addLog(`⚠️ You owe $${pendingRentDebt.owed} rent to ${pendingRentDebt.ownerName}. Pay rent or declare bankruptcy first.`);
+      return;
+    }
     if (hasExtraTurn) {
       addLog("⚠️ You rolled doubles! Take your extra roll before ending your turn.");
       return;
@@ -4047,31 +4104,52 @@ export default function GameBoard() {
       }
     }
 
-    // Execute atomic exchange
-    setPlayers((prev) =>
-      prev.map((p) => {
-        if (p.id === p1.id) {
-          return { ...p, money: p.money - trade.initiatorMoney + trade.targetMoney };
-        }
-        if (p.id === p2.id) {
-          return { ...p, money: p.money - trade.targetMoney + trade.initiatorMoney };
-        }
-        return p;
-      })
-    );
-
-    setPropertyOwnership((prev) => {
-      const next = { ...prev };
-      for (const id of trade.initiatorPropertyIds) next[id] = p2.id;
-      for (const id of trade.targetPropertyIds) next[id] = p1.id;
-      return next;
-    });
-
     const acceptedTrade: TradeProposal = { ...trade, status: "accepted" };
-    setTrades((prev) => prev.map((t) => (t.id === tradeId ? acceptedTrade : t)));
-    socketRef.current?.emit("trade:accepted", { trade: acceptedTrade, actionId: newActionId() });
-    addLog(`🎉 Trade completed between ${p1.name} and ${p2.name}!`);
-    setActiveTradeModal(null);
+    const applyAcceptedLocally = (serverInitiatorMoney?: number | null, serverTargetMoney?: number | null) => {
+      setPlayers((prev) =>
+        prev.map((p) => {
+          if (p.id === p1.id) {
+            return {
+              ...p,
+              money: typeof serverInitiatorMoney === "number" ? serverInitiatorMoney : p.money - trade.initiatorMoney + trade.targetMoney,
+            };
+          }
+          if (p.id === p2.id) {
+            return {
+              ...p,
+              money: typeof serverTargetMoney === "number" ? serverTargetMoney : p.money - trade.targetMoney + trade.initiatorMoney,
+            };
+          }
+          return p;
+        })
+      );
+      setPropertyOwnership((prev) => {
+        const next = { ...prev };
+        for (const id of trade.initiatorPropertyIds) next[id] = p2.id;
+        for (const id of trade.targetPropertyIds) next[id] = p1.id;
+        return next;
+      });
+      setTrades((prev) => prev.map((t) => (t.id === tradeId ? acceptedTrade : t)));
+      addLog(`🎉 Trade completed between ${p1.name} and ${p2.name}!`);
+      setActiveTradeModal(null);
+    };
+
+    if (socketRef.current?.connected && roomId) {
+      socketRef.current.emit(
+        "trade:accepted",
+        { trade: acceptedTrade, actionId: newActionId() },
+        (res: { ok?: boolean; initiatorMoney?: number | null; targetMoney?: number | null; error?: string } | null) => {
+          if (res && res.ok === false) {
+            addLog(`⚠️ Trade failed: ${res.error || "Trade rejected by server."}`);
+            return;
+          }
+          applyAcceptedLocally(res?.initiatorMoney, res?.targetMoney);
+        }
+      );
+      return;
+    }
+
+    applyAcceptedLocally();
   };
 
   const handleDeclineTrade = (tradeId: string) => {
@@ -5407,7 +5485,7 @@ export default function GameBoard() {
                 hasExtraTurn,
                 consecutiveDoubles,
                 hasRolledThisTurn: roomId ? hasRolledThisTurn : undefined,
-                hasPendingDecision: Boolean(activeModal || (showPrivateCardPopup && privateCardModal) || pendingCardDraw || pendingMoveAck || activeAuction),
+                hasPendingDecision: Boolean(activeModal || (showPrivateCardPopup && privateCardModal) || pendingCardDraw || pendingMoveAck || activeAuction || pendingRentDebt),
               });
               return (
                 <>
@@ -5442,6 +5520,30 @@ export default function GameBoard() {
                       ))}
                     </div>
                   </div>
+
+                  {pendingRentDebt && isMyTurn && (
+                    <div className="mb-1 flex w-full max-w-[44vmin] flex-col gap-1 rounded-xl border border-amber-400/50 bg-amber-950/60 p-2 text-center md:-translate-y-[3.5vmin]">
+                      <span className="text-[10px] sm:text-xs md:text-[1.15vmin] font-black uppercase tracking-wider text-amber-200">
+                        Owe ${pendingRentDebt.owed} rent to {pendingRentDebt.ownerName}
+                      </span>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handlePayPendingRent(false)}
+                          className="flex-1 rounded-lg bg-emerald-600 px-2 py-1 text-[10px] sm:text-xs md:text-[1.15vmin] font-black uppercase text-white hover:bg-emerald-500 cursor-pointer"
+                        >
+                          Pay ${pendingRentDebt.owed}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handlePayPendingRent(true)}
+                          className="flex-1 rounded-lg bg-red-600/80 px-2 py-1 text-[10px] sm:text-xs md:text-[1.15vmin] font-black uppercase text-white hover:bg-red-500 cursor-pointer"
+                        >
+                          Bankrupt
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="flex w-full max-w-[44vmin] gap-1 sm:gap-1.5 md:gap-[1.2vmin] md:-translate-y-[3.5vmin]">
                     {turnControls.showRollButton ? (
@@ -7756,7 +7858,7 @@ export default function GameBoard() {
                           Place a Bid (Shows Resulting Total Bid):
                         </span>
                         <div className="grid grid-cols-3 gap-1.5 md:gap-[1vmin]">
-                          {[2, 10, 100].map((inc) => (
+                          {(!highestBidder ? [0, 10, 100] : [2, 10, 100]).map((inc) => (
                             <BidButton
                               key={inc}
                               increment={inc}

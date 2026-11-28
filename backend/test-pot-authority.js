@@ -162,8 +162,31 @@ const cleanup = async () => {
     let state = await syncState(A);
     check('setup: initial room pot is 0', state && state.pot === 0);
 
+    // Helper to walk a player deterministically via forced dice without reusing single-use skill cards
+    const stepPlayerTo = async (sock, otherSock, pid, otherPid, targetTile) => {
+      await emitAck(sock, 'room:update-settings', { settings: { enableAuction: false } });
+      let st = await syncState(sock);
+      let cur = playerIn(st, pid).position;
+      let dist = (targetTile - cur + 40) % 40;
+      while (dist > 0) {
+        const step = Math.min(dist, 11);
+        const d1 = step === 1 ? 0 : Math.max(1, Math.floor(step / 2));
+        const d2 = step - d1;
+        const forced = d1 === d2 && step >= 3 ? [d1 - 1, d2 + 1] : [d1, d2];
+        await emitAck(sock, 'turn:ended', { playerId: pid });
+        await emitAck(otherSock, 'turn:ended', { playerId: otherPid });
+        await emitAck(sock, 'player:rolled', { playerId: pid, _testForcedDice: forced });
+        const mv = await emitAck(sock, 'player:moved', { playerId: pid, actionId: newActionId() });
+        if (mv && mv.pendingCardDraw && dist - step > 0) {
+          await emitAck(sock, 'card:draw', { playerId: pid, actionId: newActionId(), _testForcedRoll: 5 });
+        }
+        dist -= step;
+      }
+    };
+
     // Start the game by having Player 1 roll and move
-    const firstRoll = await emitAck(A, 'player:rolled', { playerId: 1 });
+    await emitAck(A, 'room:update-settings', { settings: { enableAuction: false } });
+    const firstRoll = await emitAck(A, 'player:rolled', { playerId: 1, _testForcedDice: [1, 3] });
     check('setup: game started via player:rolled', !!(firstRoll && firstRoll.ok));
     await emitAck(A, 'player:moved', { playerId: 1, actionId: newActionId() });
 
@@ -171,19 +194,9 @@ const cleanup = async () => {
     // Step Alice to tile 30 (CLUB)
     // ------------------------------------------------------------------------
     console.log('\n--- Stepping Alice to tile 30 (CLUB) ---');
+    await stepPlayerTo(A, B, 1, 2, 30);
     state = await syncState(A);
     let p1Pos = playerIn(state, 1).position;
-    let distTo30 = (30 - p1Pos + 40) % 40;
-
-    while (distTo30 > 0) {
-      const step = Math.min(distTo30, 6);
-      await emitAck(A, 'player:skill-card', { movement: step, playerId: 1 });
-      await emitAck(A, 'player:moved', { playerId: 1, actionId: newActionId() });
-      distTo30 -= step;
-    }
-
-    state = await syncState(A);
-    p1Pos = playerIn(state, 1).position;
     check('Alice successfully landed on tile 30 (CLUB)', p1Pos === 30, `pos=${p1Pos}`);
 
     const aliceMoneyBeforeClub = playerIn(state, 1).money;
@@ -250,13 +263,7 @@ const cleanup = async () => {
     // Distance from 30 to 20 is 30 steps
     // ------------------------------------------------------------------------
     console.log('\n--- Stepping Alice to tile 20 (REST HOUSE) ---');
-    let distTo20 = (20 - 30 + 40) % 40; // 30 steps
-    while (distTo20 > 0) {
-      const step = Math.min(distTo20, 6);
-      await emitAck(A, 'player:skill-card', { movement: step, playerId: 1 });
-      await emitAck(A, 'player:moved', { playerId: 1, actionId: newActionId() });
-      distTo20 -= step;
-    }
+    await stepPlayerTo(A, B, 1, 2, 20);
 
     state = await syncState(A);
     p1Pos = playerIn(state, 1).position;
@@ -342,13 +349,7 @@ const cleanup = async () => {
     // 8. Reconnect and sync state test
     console.log('\n--- 8. RECONNECT & RESTORE POT SYNCHRONIZATION ---');
     // Step Bob to tile 30 (CLUB) so pot accumulates again
-    let bobDistTo30 = (30 - 0 + 40) % 40;
-    while (bobDistTo30 > 0) {
-      const step = Math.min(bobDistTo30, 6);
-      await emitAck(B, 'player:skill-card', { movement: step, playerId: 2 });
-      await emitAck(B, 'player:moved', { playerId: 2, actionId: newActionId() });
-      bobDistTo30 -= step;
-    }
+    await stepPlayerTo(B, A, 2, 1, 30);
     const bobClubAck = await emitAck(B, 'club:pay', {
       playerId: 2,
       actionId: newActionId(),

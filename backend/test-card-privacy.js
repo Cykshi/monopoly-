@@ -113,9 +113,15 @@ async function movePlayerToTile(activeSocket, otherSocket, playerId, otherPlayer
   if (dist === 0) return;
 
   while (dist > 0) {
-    const step = Math.min(dist, 6);
-    await emitAck(activeSocket, 'player:skill-card', { movement: step, playerId });
-    await emitAck(activeSocket, 'player:moved', { playerId, actionId: newActionId() });
+    const step = Math.min(dist, 11);
+    const d1 = step === 1 ? 0 : Math.max(1, Math.floor(step / 2));
+    const d2 = step - d1;
+    const forced = d1 === d2 && step >= 3 ? [d1 - 1, d2 + 1] : [d1, d2];
+    await emitAck(activeSocket, 'player:rolled', { playerId, _testForcedDice: forced });
+    const mv = await emitAck(activeSocket, 'player:moved', { playerId, actionId: newActionId() });
+    if (mv && mv.pendingCardDraw && dist - step > 0) {
+      await emitAck(activeSocket, 'card:draw', { playerId, actionId: newActionId(), _testForcedRoll: 5 });
+    }
     dist -= step;
     if (dist > 0) {
       await emitAck(activeSocket, 'turn:ended', { playerId });

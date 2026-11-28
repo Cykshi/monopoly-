@@ -256,6 +256,12 @@ async function cleanup() {
       liqRes?.ok === false && liqRes?.code === 'INSUFFICIENT_FUNDS_LIQUIDATE' && liqRes?.liquidatableValue > 0,
       JSON.stringify(liqRes));
 
+    // Trying to end turn while rent debt is pending must be REJECTED (RENT_PENDING)
+    const skipRentTurn = await emitAck(A, 'turn:ended', { playerId: 1 });
+    check('cannot skip unpaid rent by calling turn:ended (RENT_PENDING)',
+      skipRentTurn?.ok === false && skipRentTurn?.code === 'RENT_PENDING',
+      JSON.stringify(skipRentTurn));
+
     // Without allowLiquidation, bankruptcy transfers tiles AND liquidates tile 1's house refund to creditor B
     const bBefore = (await syncState(A)).players.find((p) => p.id === 2).money;
     const bankRes = await emitAck(A, 'rent:paid', { payerId: 1, ownerId: 2, tileId: 2, actionId: aid() });

@@ -1696,7 +1696,10 @@ io.on('connection', (socket) => {
     const requested = normalizeRoomCode(payload && payload.roomId);
     const token = payload && payload.token;
 
-    if (socket.data.roomId) leaveRoom(socket, true);
+    // Detach any prior room binding. Only treat it as an explicit leave (which
+    // invalidates the old session token) when switching to a DIFFERENT room —
+    // rejoining the SAME room on an already-bound socket must keep its token valid.
+    if (socket.data.roomId) leaveRoom(socket, socket.data.roomId !== requested);
 
     const resolved = requested ? resolveSession(token, requested) : null;
 
@@ -2709,6 +2712,16 @@ io.on('connection', (socket) => {
         room.propertyMortgaged
       );
       if (payer.money + liquidatableValue >= amount) {
+        // Lock the turn with a pending pay_rent debt so the player cannot skip
+        // paying rent by clicking End Turn (or rolling again) before settling.
+        room.pendingAction = {
+          type: 'pay_rent',
+          playerId: payer.id,
+          ownerId: owner.id,
+          tileId: data.tileId,
+          amount,
+        };
+        persistRoom(room);
         const err = {
           ok: false,
           code: 'INSUFFICIENT_FUNDS_LIQUIDATE',
@@ -2726,6 +2739,11 @@ io.on('connection', (socket) => {
     // claimed before either balance is touched.
     const replayError = actionGate(room, ack, data.actionId);
     if (replayError) return replayError;
+
+    // Clear any pending pay_rent debt once rent is settled (paid or bankrupt).
+    if (room.pendingAction && room.pendingAction.type === 'pay_rent' && room.pendingAction.playerId === payer.id) {
+      room.pendingAction = null;
+    }
 
     // Debit the payer and credit the owner, both by the SERVER's amount. The
     // payer cannot go below zero (the existing rule), so the transfer is capped
@@ -3252,6 +3270,11 @@ io.on('connection', (socket) => {
       return reject(ack, 'CARD_PENDING', 'Resolve your card action before rolling again.');
     }
 
+    // A pending rent debt MUST be paid (or bankrupt) before rolling again.
+    if (room.pendingAction && room.pendingAction.type === 'pay_rent' && room.pendingAction.playerId === rollerId) {
+      return reject(ack, 'RENT_PENDING', 'Pay your owed rent or declare bankruptcy before rolling again.');
+    }
+
     // ===== ONE ROLL PER TURN (EXCEPT AUTHORIZED DOUBLES) =====
     // An unspent roll already belonging to this player means they are asking to
     // roll again before using the first one — a reroll. Refused.
@@ -3552,6 +3575,11 @@ io.on('connection', (socket) => {
     // Pending card draw must be resolved before ending the turn
     if (room.pendingAction && room.pendingAction.type === 'card_draw' && room.pendingAction.playerId === room.currentTurnPlayerId) {
       return reject(ack, 'CARD_PENDING', 'Resolve your card action before ending your turn.');
+    }
+
+    // Pending rent debt must be settled (paid or bankrupt) before ending the turn
+    if (room.pendingAction && room.pendingAction.type === 'pay_rent' && room.pendingAction.playerId === room.currentTurnPlayerId) {
+      return reject(ack, 'RENT_PENDING', 'Pay your owed rent or declare bankruptcy before ending your turn.');
     }
 
     // Mandatory property decision under auction rule must resolve before ending turn
