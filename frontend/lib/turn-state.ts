@@ -103,7 +103,7 @@ export function computeTurnControls(params: TurnControlsParams): TurnControlsRes
       showEndTurnButton: false,
       showWaitingState: false,
       badgeText: gamePhase,
-      waitingText: "",
+      waitingText: "⏳ Resolving...",
     };
   }
 

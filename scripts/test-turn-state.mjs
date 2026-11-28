@@ -212,7 +212,35 @@ check('doubles + pending card: Roll Again button is HIDDEN until card resolves',
   pendingCardWithDoubles.showRollButton === false && pendingCardWithDoubles.canRoll === false);
 
 check('doubles + pending card: badge does NOT prematurely prompt DOUBLES! ROLL AGAIN',
-  !pendingCardWithDoubles.badgeText.includes('ROLL AGAIN'));
+  !pendingCardWithDoubles.badgeText.includes('ROLL AGAIN') && pendingCardWithDoubles.waitingText.length > 0);
+
+const pendingCardNonDoubles = computeTurnControls({
+  isMyTurn: true,
+  gamePhase: 'ACTION',
+  isRolling: false,
+  isMoving: false,
+  hasExtraTurn: false,
+  consecutiveDoubles: 0,
+  hasPendingDecision: true,
+});
+
+check('non-doubles + pending card: End Turn is hidden while card/landing resolves',
+  pendingCardNonDoubles.showEndTurnButton === false && pendingCardNonDoubles.canEndTurn === false);
+
+const finishedNonDoubles = computeTurnControls({
+  isMyTurn: true,
+  gamePhase: 'END TURN',
+  isRolling: false,
+  isMoving: false,
+  hasExtraTurn: false,
+  consecutiveDoubles: 0,
+  hasPendingDecision: false,
+});
+
+check('non-doubles AFTER landing/card finishes: END TURN appears and is enabled',
+  finishedNonDoubles.showEndTurnButton === true &&
+  finishedNonDoubles.canEndTurn === true &&
+  finishedNonDoubles.showRollButton === false);
 
 const resolvedCardWithDoubles = computeTurnControls({
   isMyTurn: true,

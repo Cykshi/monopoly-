@@ -637,6 +637,7 @@ export default function GameBoard() {
   const [pendingMoveAck, setPendingMoveAck] = useState(false);
   const [pendingCardDraw, setPendingCardDraw] = useState(false);
   const isRollingRef = useRef(false);
+  const isMovingRef = useRef(false);
   const [specialModal, setSpecialModal] = useState<"treasure" | "surprise" | "tax" | "resthouse" | null>(null);
   const [propertyHouses, setPropertyHouses] = useState<Record<number, number>>(INITIAL_HOUSES);
   const [propertyOwnership, setPropertyOwnership] = useState<Record<number, number>>(PROPERTY_OWNERSHIP);
@@ -855,7 +856,9 @@ export default function GameBoard() {
     setIsStartingGame(false);
     setIsGameStarted(true);
     setServerGameStarted(true);
-    setGamePhase("YOUR TURN");
+    if (!isRollingRef.current && !isMovingRef.current) {
+      setGamePhase("YOUR TURN");
+    }
 
     if (normalized.players) {
       setPlayers((prev) => {
@@ -1647,14 +1650,23 @@ export default function GameBoard() {
       else setHasExtraTurn(false);
       if (typeof data?.currentTurnPlayerId !== "number") return;
 
-      setGamePhase("YOUR TURN");
-      isRollingRef.current = false;
-      setIsRolling(false);
-      setIsMoving(false);
-      setPendingMoveAck(false);
-      setPendingCardDraw(false);
-      setPrivateCardModal(null);
-      setShowPrivateCardPopup(false);
+      const prevTurnPlayerId = playersRef.current.find((p) => p.isCurrentPlayer)?.id ?? null;
+      const isSameActivePlayerMidRoll =
+        data.currentTurnPlayerId === myPlayerIdRef.current &&
+        data.currentTurnPlayerId === prevTurnPlayerId &&
+        (isRollingRef.current || isMovingRef.current);
+
+      if (!isSameActivePlayerMidRoll) {
+        setGamePhase("YOUR TURN");
+        isRollingRef.current = false;
+        setIsRolling(false);
+        isMovingRef.current = false;
+        setIsMoving(false);
+        setPendingMoveAck(false);
+        setPendingCardDraw(false);
+        setPrivateCardModal(null);
+        setShowPrivateCardPopup(false);
+      }
       if (data.currentTurnPlayerId !== myPlayerIdRef.current) {
         setActiveModal(null);
       }
@@ -2556,6 +2568,7 @@ export default function GameBoard() {
       moveTimeoutRef.current = null;
     }
 
+    isMovingRef.current = true;
     setIsMoving(true);
     setGamePhase("MOVING...");
     setPlayers((prev) => prev.map((p) => (p.id === player.id ? { ...p, mood: "flat" } : p)));
@@ -2565,6 +2578,7 @@ export default function GameBoard() {
 
     const step = () => {
       if (remaining <= 0) {
+        isMovingRef.current = false;
         setIsMoving(false);
         setGamePhase("ACTION");
         // Movement is complete: ASK the server to apply it. No position is sent
@@ -2605,8 +2619,11 @@ export default function GameBoard() {
                   })
                 ) {
                   const landedTile = BOARD_TILES[res.position] ?? BOARD_TILES[currentPos];
-                  if (res.pendingCardDraw || landedTile?.type === "card") {
+                  const isCardLanding = Boolean(res.pendingCardDraw || landedTile?.type === "card");
+                  if (isCardLanding) {
                     setPendingCardDraw(true);
+                  } else {
+                    setGamePhase(res.hasExtraTurn ? "ACTION" : "END TURN");
                   }
                   setPendingMoveAck(false);
                   if (landedTile) handleLanding(landedTile, player.id, true);
@@ -3290,7 +3307,7 @@ export default function GameBoard() {
 
   const rollDice = () => {
     if (!isMyTurn || isRolling || isRollingRef.current || isMoving || winner) return;
-    if (activeModal || privateCardModal || showPrivateCardPopup || pendingCardDraw || pendingMoveAck || activeAuction) return;
+    if (activeModal || (showPrivateCardPopup && privateCardModal) || pendingCardDraw || pendingMoveAck || activeAuction) return;
     if (gamePhase !== "YOUR TURN" && !(gamePhase === "ACTION" && hasExtraTurn)) return;
     if (currentPlayer?.isResting && restHouseMode === "rest") {
       addLog(`${currentPlayer.name} is resting and cannot play this turn.`);
@@ -3343,8 +3360,65 @@ export default function GameBoard() {
           // Unwind the optimistic UI so the player is not stuck in "Rolling...".
           isRollingRef.current = false;
           setIsRolling(false);
-          setGamePhase("YOUR TURN");
           pendingRollPlayerIdRef.current = null;
+
+          if (res?.code === "NO_EXTRA_ROLL") {
+            // Player already rolled and moved this turn with no extra roll:
+            // show END TURN immediately rather than trapping on Roll.
+            setHasExtraTurn(false);
+            setGamePhase("END TURN");
+            return;
+          }
+
+          if (res?.code === "ROLL_ALREADY_PENDING") {
+            // Recover from a previously unconsumed server roll by applying player:moved
+            // so the player lands cleanly and reaches END TURN (or extra roll on doubles).
+            setPendingMoveAck(true);
+            socketRef.current?.emit(
+              "player:moved",
+              { playerId: roller.id, actionId: newActionId() },
+              (mvRes: { ok: boolean; position?: number; money?: number; inJail?: boolean; jailTurns?: number; consecutiveDoubles?: number; hasExtraTurn?: boolean; pendingCardDraw?: boolean; code?: string } | null) => {
+                if (mvRes && mvRes.ok && typeof mvRes.position === "number") {
+                  if (typeof mvRes.consecutiveDoubles === "number") setConsecutiveDoubles(mvRes.consecutiveDoubles);
+                  if (typeof mvRes.hasExtraTurn === "boolean") setHasExtraTurn(mvRes.hasExtraTurn);
+                  setPlayers((prev) =>
+                    prev.map((p) =>
+                      p.id === roller.id
+                        ? {
+                            ...p,
+                            position: mvRes.position as number,
+                            ...(typeof mvRes.money === "number" ? { money: mvRes.money } : {}),
+                            ...(typeof mvRes.inJail === "boolean" ? { inJail: mvRes.inJail, jailTurns: mvRes.jailTurns ?? p.jailTurns } : {}),
+                          }
+                        : p
+                    )
+                  );
+                  const landedTile = BOARD_TILES[mvRes.position];
+                  const isCardLanding = Boolean(mvRes.pendingCardDraw || landedTile?.type === "card");
+                  if (isCardLanding) {
+                    setPendingCardDraw(true);
+                    setGamePhase("ACTION");
+                  } else {
+                    setGamePhase(mvRes.hasExtraTurn ? "ACTION" : "END TURN");
+                  }
+                  setPendingMoveAck(false);
+                  if (landedTile) handleLanding(landedTile, roller.id, true);
+                } else {
+                  setPendingMoveAck(false);
+                  // If failed jail roll blocked movement (IN_JAIL), show END TURN
+                  if (mvRes?.code === "IN_JAIL") {
+                    setHasExtraTurn(false);
+                    setGamePhase("END TURN");
+                  } else {
+                    setGamePhase("END TURN");
+                  }
+                }
+              }
+            );
+            return;
+          }
+
+          setGamePhase("YOUR TURN");
           addLog(`⚠️ Roll refused: ${res?.error || res?.code || "no response"}`);
           return;
         }
@@ -5147,7 +5221,7 @@ export default function GameBoard() {
                 hasWinner: Boolean(winner),
                 hasExtraTurn,
                 consecutiveDoubles,
-                hasPendingDecision: Boolean(activeModal || privateCardModal || showPrivateCardPopup || pendingCardDraw || pendingMoveAck || activeAuction),
+                hasPendingDecision: Boolean(activeModal || (showPrivateCardPopup && privateCardModal) || pendingCardDraw || pendingMoveAck || activeAuction),
               });
               return (
                 <>
