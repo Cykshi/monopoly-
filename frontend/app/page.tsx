@@ -18,6 +18,10 @@ import {
   extractAuthoritativeStartState,
   type GameStartedPayload,
 } from "@/lib/start-game";
+import {
+  computeJoinButtonState,
+  resolveLandingSessionState,
+} from "@/lib/invite-session";
 
 interface Tile {
   id: number;
@@ -504,56 +508,16 @@ const getStoredPlayerName = (): string => {
   }
 };
 
-const getUrlRoomParam = (): string | null => {
-  if (typeof window === "undefined") return null;
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const raw = params.get("room") || params.get("code") || params.get("join");
-    if (!raw) return null;
-    return raw.trim().toUpperCase().replace(/[^A-Z2-9]/g, "").slice(0, 6) || null;
-  } catch {
-    return null;
-  }
-};
+const getLandingSessionResolution = () =>
+  resolveLandingSessionState({
+    search: typeof window !== "undefined" ? window.location.search : "",
+    lastRoom: getStoredLastRoom(),
+    getToken: loadSessionToken,
+  });
 
-// Check whether we have an active, restorable game/lobby session.
-// This is true if we have a recorded last-room AND a valid session token for that room,
-// UNLESS the URL carries a genuine invitation for a different room.
-const hasActiveRoomSession = (): boolean => {
-  const lastRoom = getStoredLastRoom();
-  if (!lastRoom) return false;
-  const token = loadSessionToken(lastRoom);
-  if (!token) return false;
+const hasActiveRoomSession = (): boolean => getLandingSessionResolution().hasActiveSession;
 
-  const urlRoom = getUrlRoomParam();
-  // If arrived via invite link for a DIFFERENT room where we have no session,
-  // that genuine invitation takes precedence over restoring the old room.
-  if (urlRoom && urlRoom !== lastRoom && !loadSessionToken(urlRoom)) {
-    return false;
-  }
-  return true;
-};
-
-// Returns a room code ONLY if there is a GENUINE pending invitation.
-// If the room code in the URL matches the player's own active room or any room
-// they already hold a session token for, it is reconnection data, NOT an invitation.
-const getPendingInvitationCode = (): string | null => {
-  const urlRoom = getUrlRoomParam();
-  if (!urlRoom) return null;
-
-  // If the player already holds a session token for this room, it is reconnection data.
-  if (loadSessionToken(urlRoom)) {
-    return null;
-  }
-
-  // If this matches the stored last room and that room has a session token, it's reconnection data.
-  const lastRoom = getStoredLastRoom();
-  if (urlRoom === lastRoom && loadSessionToken(lastRoom)) {
-    return null;
-  }
-
-  return urlRoom;
-};
+const getPendingInvitationCode = (): string | null => getLandingSessionResolution().pendingInviteCode;
 
 export default function GameBoard() {
   const socketRef = useRef<Socket | null>(null);
@@ -600,11 +564,10 @@ export default function GameBoard() {
   // Distinguish genuine invitations from reconnection to an existing session.
   const [isRestoringSession, setIsRestoringSession] = useState<boolean>(() => hasActiveRoomSession());
   const [inviteCode, setInviteCode] = useState<string | null>(() => getPendingInvitationCode());
-  const autoJoinAttemptedRef = useRef(false);
-  const [roomId, setRoomId] = useState<string | null>(() => (hasActiveRoomSession() ? getStoredLastRoom() : null));
+  const [roomId, setRoomId] = useState<string | null>(() => getLandingSessionResolution().restoreRoomId);
   const [roomRole, setRoomRole] = useState<"host" | "guest" | null>(null);
   const [peerCount, setPeerCount] = useState(1);
-  const [joinCode, setJoinCode] = useState(() => getPendingInvitationCode() || "");
+  const [joinCode, setJoinCode] = useState(() => getLandingSessionResolution().initialJoinCode);
   const [lobbyError, setLobbyError] = useState<string | null>(null);
   // The name typed on the Create/Join screen. Required before either button can
   // be pressed; it rides along on room:create / room:join so the server's player
@@ -643,23 +606,17 @@ export default function GameBoard() {
   // Durable session token issued by the server on join. Kept in memory for the
   // live socket and mirrored to localStorage (keyed by room code) so a page
   // refresh can rebind to the same player record via player:rejoin.
-  const [sessionToken, setSessionToken] = useState<string | null>(() => {
-    if (!hasActiveRoomSession()) return null;
-    const lastRoom = getStoredLastRoom();
-    return lastRoom ? loadSessionToken(lastRoom) : null;
-  });
+  const [sessionToken, setSessionToken] = useState<string | null>(() => getLandingSessionResolution().restoreToken);
   // Which player record in `players` this browser controls. Learned from the
   // server on a rejoin (playerState.me.id) so a refreshed client repaints the
   // correct seat instead of guessing from isCurrentPlayer.
   const [myPlayerId, setMyPlayerId] = useState<number | null>(null);
   const sessionTokenRef = useRef<string | null>(
-    typeof window !== "undefined" && hasActiveRoomSession() && getStoredLastRoom()
-      ? loadSessionToken(getStoredLastRoom()!)
-      : null
+    typeof window !== "undefined" ? getLandingSessionResolution().restoreToken : null
   );
   // Mirror of roomId that reconnect handlers can read without being re-created
   // (the socket effect runs once, so a plain state read there would be stale).
-  const socketRoomRef = useRef<string | null>(hasActiveRoomSession() ? getStoredLastRoom() : null);
+  const socketRoomRef = useRef<string | null>(getLandingSessionResolution().restoreRoomId);
 
   const [lobbyBusy, setLobbyBusy] = useState(false);
   const [dice, setDice] = useState<[number, number]>([1, 1]);
@@ -1076,24 +1033,28 @@ export default function GameBoard() {
   //    Crucially: NEVER mistake the player's own active room session for a new invitation.
   useEffect(() => {
     try {
-      const lastRoom = getStoredLastRoom();
-      if (lastRoom && hasActiveRoomSession()) {
-        socketRoomRef.current = lastRoom;
-      } else if (!hasActiveRoomSession()) {
+      const resolution = getLandingSessionResolution();
+      if (resolution.hasActiveSession && resolution.restoreRoomId && resolution.restoreToken) {
+        socketRoomRef.current = resolution.restoreRoomId;
+        sessionTokenRef.current = resolution.restoreToken;
+        setSessionToken(resolution.restoreToken);
+        setRoomId(resolution.restoreRoomId);
+        setIsRestoringSession(true);
+      } else {
         socketRoomRef.current = null;
+        setIsRestoringSession(false);
       }
       const savedName = getStoredPlayerName();
       if (savedName) setEntryName((prev) => prev || savedName.slice(0, PLAYER_NAME_MAX));
+
+      if (resolution.pendingInviteCode) {
+        setJoinCode(resolution.pendingInviteCode);
+        setInviteCode(resolution.pendingInviteCode);
+      } else {
+        setInviteCode(null);
+      }
     } catch {
       // ignore
-    }
-
-    const genuineInvite = getPendingInvitationCode();
-    if (genuineInvite) {
-      setJoinCode(genuineInvite);
-      setInviteCode(genuineInvite);
-    } else {
-      setInviteCode(null);
     }
   }, []);
 
@@ -2324,40 +2285,12 @@ export default function GameBoard() {
           setRoomRole("guest");
         }
         savePlayerName(name);
+        setInviteCode(null);
         setJoinCode("");
       });
     },
     [joinCode, entryName, updateBrowserUrlWithRoom]
   );
-
-  // If arrived via invite link with confirmed room code and saved player name,
-  // automatically proceed to join once socket connection is ready.
-  useEffect(() => {
-    if (
-      autoJoinAttemptedRef.current ||
-      !inviteCode ||
-      roomId ||
-      lobbyBusy ||
-      !isConnected ||
-      !entryName.trim()
-    ) {
-      return;
-    }
-
-    const existingToken = loadSessionToken(inviteCode);
-    if (existingToken) {
-      // Reconnect handled via player:rejoin in handleConnect
-      return;
-    }
-
-    const currentRoom = socketRoomRef.current;
-    if (currentRoom && currentRoom !== inviteCode && loadSessionToken(currentRoom)) {
-      return;
-    }
-
-    autoJoinAttemptedRef.current = true;
-    handleJoinRoom(undefined, inviteCode, entryName);
-  }, [inviteCode, roomId, lobbyBusy, isConnected, entryName, handleJoinRoom]);
 
   // Stage a colour selection locally. Selecting a colour highlights it
   // but does NOT automatically enter the game or submit to the server yet.
@@ -4315,6 +4248,15 @@ export default function GameBoard() {
           80% { transform: translateX(0.5vmin) rotate(2deg); }
         }
         .swatch-shake { animation: swatchShake 0.55s ease-in-out; }
+        @keyframes inviteJoinGlow {
+          0%, 100% {
+            box-shadow: 0 0 18px rgba(34, 211, 238, 0.85), 0 0 38px rgba(16, 185, 129, 0.55);
+          }
+          50% {
+            box-shadow: 0 0 28px rgba(34, 211, 238, 1), 0 0 56px rgba(16, 185, 129, 0.85);
+          }
+        }
+        .invite-join-glow { animation: inviteJoinGlow 1.8s ease-in-out infinite; }
       `}</style>
 
       {/* ================= LOBBY GATE =================
@@ -4411,28 +4353,48 @@ export default function GameBoard() {
               </div>
             )}
 
-            <form onSubmit={handleJoinRoom} className="flex gap-2 md:gap-[0.8vmin]">
-              <input
-                value={joinCode}
-                onChange={(e) => {
-                  const val = e.target.value.toUpperCase().slice(0, 6);
-                  setJoinCode(val);
-                  if (inviteCode && val !== inviteCode) {
-                    setInviteCode(null);
-                  }
-                }}
-                placeholder="ROOM CODE"
-                maxLength={6}
-                className="min-w-0 flex-1 rounded-xl md:rounded-[1vmin] border border-white/15 bg-black/50 px-3 py-2.5 md:px-[1.4vmin] md:py-[1.2vmin] text-center font-mono text-base md:text-[1.7vmin] font-black uppercase tracking-wider text-cyan-200 placeholder:text-xs md:placeholder:text-[1.2vmin] placeholder:tracking-normal placeholder:text-gray-600 focus:border-cyan-400/70 focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={!isConnected || lobbyBusy || !joinCode.trim() || !entryName.trim()}
-                className="shrink-0 flex items-center justify-center min-h-[44px] rounded-xl md:rounded-[1vmin] border border-cyan-400/60 bg-cyan-500/20 px-5 py-2.5 md:px-[2vmin] md:py-[1.2vmin] text-sm md:text-[1.4vmin] font-black uppercase tracking-wide text-cyan-100 shadow-[0_0_2.2vmin_rgba(34,211,238,0.7),0_0_5.5vmin_rgba(34,211,238,0.35)] transition-all hover:scale-[1.02] hover:bg-cyan-500/35 hover:shadow-[0_0_3vmin_rgba(34,211,238,0.9),0_0_8vmin_rgba(34,211,238,0.5)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
-              >
-                {inviteCode && joinCode.trim() === inviteCode ? "Join Invited Room" : "Join"}
-              </button>
-            </form>
+            {(() => {
+              const joinButtonState = computeJoinButtonState({
+                inviteCode,
+                joinCode,
+                entryName,
+                isConnected,
+                lobbyBusy,
+              });
+              return (
+                <form onSubmit={handleJoinRoom} className="flex gap-2 md:gap-[0.8vmin]">
+                  <input
+                    value={joinCode}
+                    onChange={(e) => {
+                      const val = e.target.value.toUpperCase().slice(0, 6);
+                      setJoinCode(val);
+                      if (inviteCode && val !== inviteCode) {
+                        setInviteCode(null);
+                      }
+                    }}
+                    placeholder="ROOM CODE"
+                    maxLength={6}
+                    className={`min-w-0 flex-1 rounded-xl md:rounded-[1vmin] border bg-black/50 px-3 py-2.5 md:px-[1.4vmin] md:py-[1.2vmin] text-center font-mono text-base md:text-[1.7vmin] font-black uppercase tracking-wider text-cyan-200 placeholder:text-xs md:placeholder:text-[1.2vmin] placeholder:tracking-normal placeholder:text-gray-600 focus:border-cyan-400/70 focus:outline-none ${
+                      joinButtonState.isInvitePrefilled
+                        ? "border-cyan-400/80 shadow-[0_0_1.8vmin_rgba(34,211,238,0.45)]"
+                        : "border-white/15"
+                    }`}
+                  />
+                  <button
+                    type="submit"
+                    disabled={joinButtonState.disabled}
+                    data-invite-highlighted={joinButtonState.isHighlighted ? "true" : "false"}
+                    className={`shrink-0 flex items-center justify-center min-h-[44px] rounded-xl md:rounded-[1vmin] px-5 py-2.5 md:px-[2vmin] md:py-[1.2vmin] text-sm md:text-[1.4vmin] font-black uppercase tracking-wide transition-all hover:scale-[1.02] active:scale-95 disabled:cursor-not-allowed cursor-pointer ${
+                      joinButtonState.isHighlighted
+                        ? "invite-join-glow border-2 border-cyan-300 bg-gradient-to-r from-cyan-500/45 to-emerald-500/40 text-white ring-2 ring-cyan-300/60 hover:from-cyan-400/60 hover:to-emerald-400/55 disabled:opacity-75"
+                        : "border border-cyan-400/60 bg-cyan-500/20 text-cyan-100 shadow-[0_0_2.2vmin_rgba(34,211,238,0.7),0_0_5.5vmin_rgba(34,211,238,0.35)] hover:bg-cyan-500/35 hover:shadow-[0_0_3vmin_rgba(34,211,238,0.9),0_0_8vmin_rgba(34,211,238,0.5)] disabled:opacity-40"
+                    }`}
+                  >
+                    {joinButtonState.label}
+                  </button>
+                </form>
+              );
+            })()}
 
             {lobbyError && (
               <p className="mt-2.5 md:mt-[1.2vmin] rounded-lg md:rounded-[0.8vmin] border-red-500/40 bg-red-500/10 px-3 py-2 md:px-[1.2vmin] md:py-[0.8vmin] text-center text-xs md:text-[1.1vmin] font-bold text-red-300">

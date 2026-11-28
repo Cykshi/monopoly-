@@ -5,6 +5,14 @@ import { createRequire } from 'node:module';
 const req = createRequire(join(homedir(), '.vscode/extensions/danielsanmedium.dscodegpt-3.24.77/standalone/'));
 const { chromium } = req('patchright');
 
+function assert(cond, msg) {
+  if (!cond) {
+    console.error(`FAIL: ${msg}`);
+    process.exit(1);
+  }
+  console.log(`PASS: ${msg}`);
+}
+
 async function testInviteLinkFlow() {
   console.log('--- STARTING INVITE LINK BROWSER VERIFICATION ---');
   const browser = await chromium.launch({
@@ -33,76 +41,78 @@ async function testInviteLinkFlow() {
   await hostPage.click('button:has-text("CREATE A ROOM")');
   await hostPage.waitForTimeout(1000);
 
-  // Check URL updated with ?room=
   const hostUrl = hostPage.url();
-  console.log('2. Host URL after room creation:', hostUrl);
   const match = hostUrl.match(/[?&]room=([A-Z2-9]{6})/i);
-  if (!match) {
-    console.error('FAIL: Host URL does not contain ?room=<CODE>');
-    await browser.close();
-    process.exit(1);
-  }
+  assert(Boolean(match), `Host URL contains ?room=<CODE> (${hostUrl})`);
   const roomCode = match[1].toUpperCase();
-  console.log(`3. Detected generated Room Code: ${roomCode}`);
 
-  // Check that Copy Invite Link button exists in Colour Picker modal
-  const copyInviteBtnModal = await hostPage.$('button[title*="Copy shareable invite link"]');
-  console.log('4. Copy Invite Link button present in Colour Picker:', !!copyInviteBtnModal);
-
-  // Pick color for host
-  const swatches = await hostPage.$$('button[title^="Choose"]');
-  if (swatches.length > 0) {
-    await swatches[0].click();
-    await hostPage.waitForTimeout(800);
-  }
-
-  // Check Copy Invite Link button in sidebar
-  const copyInviteBtnSidebar = await hostPage.$('button:has-text("Copy Invite Link")');
-  console.log('5. Copy Invite Link button present in Sidebar:', !!copyInviteBtnSidebar);
-
-  // Context 2: Guest opens invite link with ?room=CODE
-  console.log(`6. Opening Guest context with invite link: ${FRONTEND_URL}/?room=${roomCode}`);
+  // Context 2: Guest opens invite link with NO active session (even if they had a saved name!)
+  console.log(`2. Opening Guest context with invite link: ${FRONTEND_URL}/?room=${roomCode}`);
   const guestContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  await guestContext.addInitScript(() => {
+    window.localStorage.setItem('monopoly_player_name', 'SavedGuestName');
+  });
   const guestPage = await guestContext.newPage();
   await guestPage.goto(`${FRONTEND_URL}/?room=${roomCode}`, { waitUntil: 'domcontentloaded', timeout: 10000 });
-  await guestPage.waitForTimeout(800);
+  await guestPage.waitForTimeout(1200);
 
-  // Check invite banner in lobby
-  const bannerText = await guestPage.evaluate(() => {
-    const el = document.querySelector('.border-cyan-400\\/50');
-    return el ? el.textContent : null;
+  // Verify Guest stays on the normal landing page and did NOT auto-join
+  const nameInputVisible = await guestPage.isVisible('#lobby-name');
+  assert(nameInputVisible, 'Guest stays on landing page with #lobby-name visible (did NOT auto-join)');
+
+  const nameEditable = await guestPage.isEditable('#lobby-name');
+  assert(nameEditable, 'Enter Your Name field is editable');
+
+  const prefilledCode = await guestPage.inputValue('input[placeholder="ROOM CODE"]');
+  assert(prefilledCode === roomCode, `Room Code input auto-populated with '${roomCode}' (got '${prefilledCode}')`);
+
+  // Verify Join button is highlighted/glowing
+  const joinBtnInfo = await guestPage.evaluate(() => {
+    const btn = document.querySelector('form button[type="submit"]');
+    if (!btn) return null;
+    return {
+      highlighted: btn.getAttribute('data-invite-highlighted'),
+      hasGlowClass: btn.classList.contains('invite-join-glow'),
+      text: btn.textContent?.trim(),
+    };
   });
-  console.log('7. Guest Lobby Invite Banner:', bannerText);
+  assert(
+    joinBtnInfo && joinBtnInfo.highlighted === 'true' && joinBtnInfo.hasGlowClass,
+    `Join button is highlighted/glowing (${JSON.stringify(joinBtnInfo)})`
+  );
 
-  // Check that ROOM CODE input is pre-filled with the room code
-  const prefilledCode = await guestPage.evaluate(() => {
-    const input = document.querySelector('input[placeholder="ROOM CODE"]');
-    return input ? input.value : null;
-  });
-  console.log(`8. Guest input pre-filled code: '${prefilledCode}' (expected '${roomCode}')`);
-  if (prefilledCode !== roomCode) {
-    console.error(`FAIL: Expected input pre-filled with '${roomCode}', got '${prefilledCode}'`);
-    await browser.close();
-    process.exit(1);
-  }
+  // Edit name character-by-character and confirm typing does NOT trigger auto-join
+  await guestPage.fill('#lobby-name', '');
+  await guestPage.type('#lobby-name', 'BobGuest', { delay: 50 });
+  await guestPage.waitForTimeout(500);
+  const stillOnLandingAfterTyping = await guestPage.isVisible('#lobby-name');
+  assert(stillOnLandingAfterTyping, 'Typing name does NOT auto-join; stays on landing page until Join is clicked');
 
-  // Guest enters name and clicks Join
-  await guestPage.fill('#lobby-name', 'BobGuest');
-  await guestPage.click('button:has-text("Join")');
+  // Click Join and verify Guest proceeds through normal join flow
+  await guestPage.click('form button[type="submit"]');
   await guestPage.waitForTimeout(1000);
 
-  // Verify Guest enters room and is at Colour Picker
   const guestInRoom = await guestPage.evaluate(() => {
-    return document.body.innerText.includes('Pick your colour') || document.body.innerText.includes('BobGuest');
+    return document.body.innerText.includes('CHOOSE YOUR COLOR') || document.body.innerText.includes('BobGuest');
   });
-  console.log('9. Guest successfully entered room via invite link:', guestInRoom);
+  assert(guestInRoom, 'Guest entered room after clicking Join');
 
-  // Verify Host sees 2 players connected
-  const hostPeerText = await hostPage.evaluate(() => {
-    const peerSpan = document.querySelector('.text-\\[11px\\].font-bold');
-    return peerSpan ? peerSpan.textContent : null;
-  });
-  console.log('10. Host sidebar connection status:', hostPeerText);
+  // Verify refreshing Guest page restores active session (does not treat as new invite)
+  await guestPage.reload({ waitUntil: 'domcontentloaded', timeout: 10000 });
+  await guestPage.waitForTimeout(1200);
+  const stillRestored = await guestPage.evaluate(() => !document.querySelector('#lobby-name'));
+  assert(stillRestored, 'Active-session refresh restores Guest session without returning to invite landing');
+
+  // Verify opening a DIFFERENT room invite link takes Guest to landing page with new room code prefilled
+  const otherRoomCode = roomCode === 'XYZ789' ? 'ABC234' : 'XYZ789';
+  await guestPage.goto(`${FRONTEND_URL}/?room=${otherRoomCode}`, { waitUntil: 'domcontentloaded', timeout: 10000 });
+  await guestPage.waitForTimeout(1000);
+  const diffRoomLanding = await guestPage.isVisible('#lobby-name');
+  const diffRoomPrefilled = await guestPage.inputValue('input[placeholder="ROOM CODE"]');
+  assert(
+    diffRoomLanding && diffRoomPrefilled === otherRoomCode,
+    `Different-room invite opens landing page with '${otherRoomCode}' prefilled (got '${diffRoomPrefilled}')`
+  );
 
   await hostContext.close();
   await guestContext.close();
