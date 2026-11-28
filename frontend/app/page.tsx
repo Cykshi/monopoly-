@@ -5959,23 +5959,25 @@ export default function GameBoard() {
 
           {/* ================= GAME OVER ================= */}
           {winner && (
-            <div className="fixed inset-0 z-[130] flex items-center justify-center bg-black/85 p-2 sm:p-3 md:p-[4vmin] backdrop-blur-md overflow-y-auto">
-              <div
-                className="w-full max-w-[380px] md:w-[46vmin] max-h-[92dvh] overflow-y-auto rounded-2xl md:rounded-[1.8vmin] border-2 p-4 sm:p-5 md:p-[3vmin] text-center shadow-2xl my-auto"
-                style={{ borderColor: winner.color, backgroundColor: "#111018" }}
-              >
-                <div className="mb-2 md:mb-[1vmin] text-3xl md:text-[4vmin]">🏆</div>
-                <h2 className="mb-1 md:mb-[0.5vmin] text-xl md:text-[2.6vmin] font-black uppercase tracking-widest text-white">
+            <div className="fixed inset-0 z-[130] flex items-center justify-center bg-[#050508]/95 p-3 backdrop-blur-sm overflow-y-auto">
+              <div className="w-full max-w-[400px] md:w-[46vmin] max-h-[94dvh] overflow-y-auto my-auto rounded-2xl md:rounded-[1.8vmin] border border-purple-400/25 bg-[#0f0c16] p-5 md:p-[3vmin] text-center shadow-[0_0_5vmin_rgba(139,92,246,0.55),0_0_12vmin_rgba(139,92,246,0.3)]">
+                <div className="mx-auto mb-3 md:mb-[1.4vmin] flex h-14 w-14 md:h-[6.4vmin] md:w-[6.4vmin] items-center justify-center rounded-2xl md:rounded-[1.4vmin] border border-purple-400/30 bg-purple-500/15 text-3xl md:text-[3.6vmin] shadow-[0_0_2.4vmin_rgba(139,92,246,0.45)]">
+                  🏆
+                </div>
+                <h2 className="text-2xl md:text-[3vmin] font-black uppercase tracking-widest text-white">
                   Game Over
                 </h2>
-                <p className="mb-3 md:mb-[2vmin] text-base md:text-[1.6vmin] font-bold" style={{ color: winner.color }}>
-                  {winner.name} wins!
+                <p className="mt-2 md:mt-[1vmin] text-base md:text-[1.7vmin] font-black tracking-wide text-purple-200">
+                  {winner.id === 0 ? "Match Ended" : `${winner.name} wins!`}
                 </p>
-                <p className="mb-4 md:mb-[2vmin] text-xs md:text-[1.2vmin] text-gray-400">Every other player has gone bankrupt.</p>
+                <p className="mt-1.5 md:mt-[0.7vmin] text-xs md:text-[1.15vmin] font-bold uppercase tracking-widest text-gray-400">
+                  {winner.id === 0 ? "No players remain in this room." : "Every other player has gone bankrupt."}
+                </p>
+                <div className="my-4 md:my-[2vmin] h-[1px] md:h-[0.1vmin] w-full bg-white/10" />
                 <button
                   type="button"
                   onClick={handleNewGame}
-                  className="w-full flex items-center justify-center min-h-[44px] rounded-xl md:rounded-[1vmin] bg-gradient-to-r from-indigo-600 to-purple-600 py-3 px-4 md:py-[1.4vmin] text-sm md:text-[1.3vmin] font-black uppercase text-white hover:scale-[1.02] active:scale-95 cursor-pointer"
+                  className="w-full flex items-center justify-center min-h-[48px] rounded-xl md:rounded-[1vmin] border border-purple-400/60 bg-gradient-to-r from-violet-600 via-purple-600 to-fuchsia-600 px-4 py-3 md:px-[2vmin] md:py-[1.35vmin] text-sm md:text-[1.45vmin] font-black uppercase tracking-widest text-white shadow-[0_0_2.4vmin_rgba(168,85,247,0.75),0_0_6vmin_rgba(139,92,246,0.4)] transition-all hover:scale-[1.02] hover:from-violet-500 hover:via-purple-500 hover:to-fuchsia-500 hover:shadow-[0_0_3.2vmin_rgba(168,85,247,0.95),0_0_9vmin_rgba(139,92,246,0.55)] active:scale-95 cursor-pointer"
                 >
                   New Game
                 </button>
