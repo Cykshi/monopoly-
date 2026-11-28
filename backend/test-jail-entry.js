@@ -807,6 +807,237 @@ const cleanup = async () => {
       playerIn(await syncState(s1), 1).money === moneyBeforeForgedBail - 100);
   }
 
+  // ============================================================================
+  // PART 9: SPEEDING, CARD JAIL TURN ADVANCE, GET OUT OF JAIL FREE CARD & RECONNECT
+  // ============================================================================
+  console.log('\n=== 9. SPEEDING, JAIL CARDS, NO EXTRA ROLL ON BREAKOUT & RECONNECT ===');
+
+  // --- 9.1 Speeding: 3 Consecutive Doubles Sends to Jail and Ends Turn ---
+  console.log('\n--- 9.1 Speeding (3 Doubles -> Jail -> Turn Ends) ---');
+  {
+    const { s1, s2, roomId } = await setupFreshRoom('SpeedyAlice', 'CalmBob');
+
+    // End opening turn cleanly so Alice starts on turn
+    await emitAck(s1, 'turn:ended', { playerId: 1 });
+    await emitAck(s2, 'turn:ended', { playerId: 2 });
+
+    let s = await syncState(s1);
+    check('Alice is current turn player for speeding test', s && s.currentTurnPlayerId === 1);
+
+    // Double 1
+    const roll1 = await emitAck(s1, 'player:rolled', { playerId: 1, _testForcedDice: [2, 2] });
+    check('Speeding roll 1: doubles granted', roll1 && roll1.ok && roll1.isDoubles && roll1.hasExtraTurn === true);
+    await emitAck(s1, 'player:moved', { playerId: 1, actionId: newActionId() });
+
+    // Double 2
+    const roll2 = await emitAck(s1, 'player:rolled', { playerId: 1, _testForcedDice: [3, 3] });
+    check('Speeding roll 2: consecutiveDoubles=2', roll2 && roll2.ok && roll2.consecutiveDoubles === 2 && roll2.hasExtraTurn === true);
+    await emitAck(s1, 'player:moved', { playerId: 1, actionId: newActionId() });
+
+    // Double 3 -> Speeding!
+    const bobRolledPromise = waitFor(s2, 'player:rolled');
+    const roll3 = await emitAck(s1, 'player:rolled', { playerId: 1, _testForcedDice: [4, 4] });
+    check('Speeding roll 3: speeding=true acknowledged', roll3 && roll3.ok && roll3.speeding === true, JSON.stringify(roll3));
+    check('Speeding roll 3: sent to Jail tile 10', roll3 && roll3.position === 10);
+    check('Speeding roll 3: inJail=true', roll3 && roll3.inJail === true);
+    check('Speeding roll 3: extra roll DENIED (hasExtraTurn=false)', roll3 && roll3.hasExtraTurn === false);
+
+    const bobRolled = await bobRolledPromise;
+    check('Bob received speeding broadcast for Alice', bobRolled && bobRolled.speeding === true && bobRolled.inJail === true);
+
+    // Alice cannot roll again (extra roll denied)
+    const rogueRoll = await emitAck(s1, 'player:rolled', { playerId: 1 });
+    check('Alice attempting to roll after speeding is rejected (NO_EXTRA_ROLL)',
+      rogueRoll && rogueRoll.ok === false && rogueRoll.code === 'NO_EXTRA_ROLL',
+      JSON.stringify(rogueRoll));
+
+    // Alice ends her turn and it cleanly passes to Bob
+    await emitAck(s1, 'turn:ended', { playerId: 1 });
+
+    s = await syncState(s2);
+    const aliceState = playerIn(s, 1);
+    check('Alice authoritative position is tile 10 after speeding', aliceState && aliceState.position === 10);
+    check('Alice authoritative inJail is true after speeding', aliceState && aliceState.inJail === true);
+    check('Turn advanced to Bob after speeding ended', s && s.currentTurnPlayerId === 2);
+
+    // Bob can roll and play normally
+    const bobRoll = await emitAck(s2, 'player:rolled', { playerId: 2, _testForcedDice: [1, 3] });
+    check('Bob rolls normally on his turn after Alice speeding', bobRoll && bobRoll.ok && bobRoll.playerId === 2);
+    await emitAck(s2, 'player:moved', { playerId: 2, actionId: newActionId() });
+    await emitAck(s2, 'turn:ended', { playerId: 2 });
+  }
+
+  // --- 9.2 Card Jail Immediately Advances Turn & Denies Actions ---
+  console.log('\n--- 9.2 Card Jail Advances Turn to Next Player ---');
+  {
+    const { s1, s2, roomId } = await setupFreshRoom('CardAlice', 'CardBob');
+    // Walk Alice to tile 14 (Surprise)
+    await walkAndJailPlayer(s1, s2, 1);
+
+    // Alice ends her turn cleanly
+    await emitAck(s1, 'turn:ended', { playerId: 1 });
+
+    const s = await syncState(s2);
+    check('Alice is in jail at tile 10 from Surprise card', playerIn(s, 1).inJail === true && playerIn(s, 1).position === 10);
+    check('Card jail passed turn to Bob (playerId=2)', s && s.currentTurnPlayerId === 2);
+
+    // Alice cannot roll or move now that turn passed
+    const alicePostCardRoll = await emitAck(s1, 'player:rolled', { playerId: 1 });
+    check('Alice cannot roll after card jail (NOT_YOUR_TURN)',
+      alicePostCardRoll && alicePostCardRoll.ok === false && alicePostCardRoll.code === 'NOT_YOUR_TURN');
+
+    // Bob can take his turn
+    const bobRoll = await emitAck(s2, 'player:rolled', { playerId: 2, _testForcedDice: [2, 3] });
+    check('Bob takes turn cleanly after Alice card jail', bobRoll && bobRoll.ok && bobRoll.playerId === 2);
+    await emitAck(s2, 'player:moved', { playerId: 2, actionId: newActionId() });
+    await emitAck(s2, 'turn:ended', { playerId: 2 });
+  }
+
+  // --- 9.3 Get Out of Jail Free Card Usage & Authorization ---
+  console.log('\n--- 9.3 Get Out of Jail Free Card (jail:use-card) ---');
+  {
+    const { s1, s2, roomId } = await setupFreshRoom('CardOwner', 'CardPeer');
+
+    // End opening turn so Player 1 starts fresh
+    await emitAck(s1, 'turn:ended', { playerId: 1 });
+    await emitAck(s2, 'turn:ended', { playerId: 2 });
+
+    // Alice lands on Treasure tile 3 and draws card 4 (grants Get Out of Jail Free card)
+    let s = await syncState(s1);
+    let pos = playerIn(s, 1).position;
+    let dist = (3 - pos + 40) % 40;
+    while (dist > 0) {
+      const step = Math.min(dist, 6);
+      await emitAck(s1, 'player:skill-card', { movement: step, playerId: 1 });
+      await emitAck(s1, 'player:moved', { playerId: 1, actionId: newActionId() });
+      dist -= step;
+      if (dist > 0) {
+        await emitAck(s1, 'turn:ended', { playerId: 1 });
+        await emitAck(s2, 'turn:ended', { playerId: 2 });
+      }
+    }
+
+    const treasureRes = await emitAck(s1, 'card:draw', { playerId: 1, actionId: newActionId(), _testForcedRoll: 4 });
+    check('Alice drew Treasure card 4 with jail card granted', treasureRes && treasureRes.ok && treasureRes.grantJailCard === true);
+
+    s = await syncState(s1);
+    check('Alice holds 1 jail card', playerIn(s, 1).jailCards === 1);
+
+    // Now send Alice to jail via Surprise card 14
+    await emitAck(s1, 'turn:ended', { playerId: 1 });
+    await emitAck(s2, 'turn:ended', { playerId: 2 });
+    await walkAndJailPlayer(s1, s2, 1);
+    await emitAck(s1, 'turn:ended', { playerId: 1 });
+
+    // Bob ends his turn so Alice has turn in jail
+    await emitAck(s2, 'turn:ended', { playerId: 2 });
+
+    s = await syncState(s1);
+    check('Alice is in jail with 1 jail card and on turn',
+      s && s.currentTurnPlayerId === 1 && playerIn(s, 1).inJail === true && playerIn(s, 1).jailCards === 1);
+
+    // Bob attempts to use Alice's jail card or use card when not in jail
+    const bobUnauthorizedUse = await emitAck(s2, 'jail:use-card', { playerId: 2, actionId: newActionId() });
+    check('Bob cannot use jail card when not his turn / not in jail',
+      bobUnauthorizedUse && bobUnauthorizedUse.ok === false);
+
+    // Alice uses Get Out of Jail Free card
+    const peerCardEvtPromise = waitFor(s2, 'jail:card-used');
+    const useCardAck = await emitAck(s1, 'jail:use-card', { playerId: 1, actionId: newActionId() });
+    check('Alice successfully uses jail card', useCardAck && useCardAck.ok === true && useCardAck.inJail === false);
+    check('Alice jailCards decremented to 0', useCardAck && useCardAck.jailCards === 0);
+
+    const peerCardEvt = await peerCardEvtPromise;
+    check('Bob received jail:card-used broadcast', peerCardEvt && peerCardEvt.playerId === 1 && peerCardEvt.inJail === false);
+
+    s = await syncState(s1);
+    check('Authoritative state confirms Alice is out of jail (inJail=false)', playerIn(s, 1).inJail === false);
+    check('Authoritative state confirms Alice jailCards=0', playerIn(s, 1).jailCards === 0);
+
+    // Alice can now roll and move normally!
+    const rollAfterCard = await emitAck(s1, 'player:rolled', { playerId: 1, _testForcedDice: [1, 4] });
+    check('Alice rolls normally after using jail card', rollAfterCard && rollAfterCard.ok && rollAfterCard.total === 5);
+    const moveAfterCard = await emitAck(s1, 'player:moved', { playerId: 1, actionId: newActionId() });
+    check('Alice moves normally after using jail card (10 + 5 = 15)', moveAfterCard && moveAfterCard.ok && moveAfterCard.position === 15);
+    await emitAck(s1, 'turn:ended', { playerId: 1 });
+  }
+
+  // --- 9.4 Doubles Escape from Jail Grants NO Extra Roll ---
+  console.log('\n--- 9.4 Doubles Escape Grants NO Extra Roll ---');
+  {
+    const { s1, s2, roomId } = await setupFreshRoom('DoublesEscapeAlice', 'DoublesEscapeBob');
+    await walkAndJailPlayer(s1, s2, 1);
+    await emitAck(s1, 'turn:ended', { playerId: 1 });
+
+    // Turn is on Bob; Bob ends turn so Alice begins turn in jail
+    await emitAck(s2, 'turn:ended', { playerId: 2 });
+
+    let s = await syncState(s1);
+    check('Alice is in jail on turn', s && s.currentTurnPlayerId === 1 && playerIn(s, 1).inJail === true);
+
+    // Alice rolls doubles [5, 5] to escape
+    const escapeRoll = await emitAck(s1, 'player:rolled', { playerId: 1, _testForcedDice: [5, 5] });
+    check('Alice rolled doubles to escape jail', escapeRoll && escapeRoll.ok && escapeRoll.isDoubles === true);
+    check('Escape roll confirms inJail=false', escapeRoll && escapeRoll.inJail === false);
+    check('Escape roll confirms hasExtraTurn=false (NO EXTRA ROLL)', escapeRoll && escapeRoll.hasExtraTurn === false);
+
+    s = await syncState(s1);
+    check('Server state hasExtraTurn is false', s && s.hasExtraTurn === false);
+
+    // Alice moves by 10 (10 + 10 = 20)
+    const moveAck = await emitAck(s1, 'player:moved', { playerId: 1, actionId: newActionId() });
+    check('Alice moves 10 spaces to tile 20', moveAck && moveAck.ok && moveAck.position === 20);
+
+    // Alice attempts second roll: MUST be rejected
+    const secondRollAck = await emitAck(s1, 'player:rolled', { playerId: 1, _testForcedDice: [2, 2] });
+    check('Alice second roll after doubles jail escape is REJECTED',
+      secondRollAck && secondRollAck.ok === false,
+      JSON.stringify(secondRollAck));
+
+    // Alice ends turn cleanly without skipping Bob
+    const endTurnAck = await emitAck(s1, 'turn:ended', { playerId: 1 });
+    check('Alice ends turn cleanly, Bob is next (currentTurnPlayerId=2)',
+      endTurnAck && endTurnAck.ok && endTurnAck.currentTurnPlayerId === 2);
+
+    // Bob takes his turn without being skipped
+    const bobRoll = await emitAck(s2, 'player:rolled', { playerId: 2, _testForcedDice: [3, 4] });
+    check('Bob takes turn cleanly without being skipped', bobRoll && bobRoll.ok && bobRoll.playerId === 2);
+    await emitAck(s2, 'player:moved', { playerId: 2, actionId: newActionId() });
+    await emitAck(s2, 'turn:ended', { playerId: 2 });
+  }
+
+  // --- 9.5 Reconnection & Refresh Preserves Jail Status ---
+  console.log('\n--- 9.5 Reconnection / Refresh Preserves Jail Status ---');
+  {
+    const { s1, s2, roomId, token1 } = await setupFreshRoom('RejoinAlice', 'RejoinBob');
+    await walkAndJailPlayer(s1, s2, 1);
+    await emitAck(s1, 'turn:ended', { playerId: 1 });
+
+    // Bob ends turn so Alice has fresh turn in jail
+    await emitAck(s2, 'turn:ended', { playerId: 2 });
+
+    let s = await syncState(s1);
+    check('Alice is in jail before disconnect', playerIn(s, 1).inJail === true && playerIn(s, 1).position === 10);
+
+    // Alice reconnects on a new socket with her token (simulating refresh/rejoin)
+    const s1New = track(await connect());
+    const rejoinAck = await emitAck(s1New, 'player:rejoin', { roomId, token: token1 });
+    check('Alice reconnected successfully (player:rejoin)', rejoinAck && rejoinAck.ok === true, JSON.stringify(rejoinAck));
+    check('Rejoin ack reports inJail=true', rejoinAck && rejoinAck.playerState && rejoinAck.playerState.me && rejoinAck.playerState.me.inJail === true);
+    check('Rejoin ack reports position=10', rejoinAck && rejoinAck.playerState && rejoinAck.playerState.me && rejoinAck.playerState.me.position === 10);
+    check('Rejoin ack reports jailTurns=0', rejoinAck && rejoinAck.playerState && rejoinAck.playerState.me && rejoinAck.playerState.me.jailTurns === 0);
+
+    const syncAfterRejoin = await syncState(s1New);
+    const aliceSynced = playerIn(syncAfterRejoin, 1);
+    check('Full sync after rejoin confirms inJail=true', aliceSynced && aliceSynced.inJail === true);
+    check('Full sync after rejoin confirms position=10', aliceSynced && aliceSynced.position === 10);
+    check('Full sync confirms it is still Alice turn (currentTurnPlayerId=1)', syncAfterRejoin && syncAfterRejoin.currentTurnPlayerId === 1);
+
+    // Alice can pay bail on the reconnected session
+    const bailAfterRejoin = await emitAck(s1New, 'jail:pay-bail', { playerId: 1, actionId: newActionId() });
+    check('Alice pays bail after reconnect and is freed', bailAfterRejoin && bailAfterRejoin.ok === true && bailAfterRejoin.inJail === false);
+  }
+
   console.log(`\n${results.length - failed}/${results.length} checks passed`);
   await cleanup();
   process.exit(failed === 0 ? 0 : 1);

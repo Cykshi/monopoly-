@@ -2942,6 +2942,12 @@ export default function GameBoard() {
     // drawing player receiving the server's targeted `card:details` event.
     // Peers receiving `card:drawn` NEVER mutate privateCardModal or activeModal.
     if (resolution.isPrivateForMe) {
+      const isJail = typeof data.inJail === "boolean" ? data.inJail : data.card?.movementType === "jail";
+      if (isJail) {
+        setHasExtraTurn(false);
+        setConsecutiveDoubles(0);
+        setGamePhase("END TURN");
+      }
       setPrivateCardModal(resolution.privateCardBanner);
       setShowPrivateCardPopup(resolution.shouldShowCardPopup);
       if (resolution.shouldOpenPropertyModal && resolution.propertyModalTileId !== null) {
@@ -3281,6 +3287,19 @@ export default function GameBoard() {
       return;
     }
 
+    if (tile.type === "go_to_jail" || tile.name?.toLowerCase() === "go to jail") {
+      setPlayers((prev) =>
+        prev.map((p) =>
+          p.id === playerId ? { ...p, position: 10, inJail: true, jailTurns: 0, mood: "flat" } : p
+        )
+      );
+      addLog(`🚨 ${player.name} landed on GO TO JAIL! Sent straight to JAIL.`);
+      setHasExtraTurn(false);
+      setConsecutiveDoubles(0);
+      setGamePhase("END TURN");
+      return;
+    }
+
     if (tile.type === "card") {
       resolveCard(tile.name === "TREASURE" ? "treasure" : "surprise", playerId, broadcast);
       return;
@@ -3367,7 +3386,7 @@ export default function GameBoard() {
           setIsMoving(false);
           setHasExtraTurn(false);
           setConsecutiveDoubles(0);
-          setGamePhase("ACTION");
+          setGamePhase("END TURN");
           return;
         }
 
@@ -3400,6 +3419,7 @@ export default function GameBoard() {
         addLog(`Rolled ${total} (${first} + ${second}) — doubles! ${player.name} breaks out of JAIL.`);
         setPlayers((prev) => prev.map((p) => (p.id === player.id ? { ...p, inJail: false, jailTurns: 0 } : p)));
         triggerJailBreak(player.id);
+        setHasExtraTurn(false);
         animateMovement(total, player.id, broadcast);
       } else {
         const nextJailTurns = (player.jailTurns || 0) + 1;

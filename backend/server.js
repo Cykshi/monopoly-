@@ -2329,6 +2329,60 @@ io.on('connection', (socket) => {
     // Burn the roll: one roll, one move. Set BEFORE the write so that even a
     // pathological re-entry cannot spend it twice.
     roll.consumed = true;
+
+    // Check for landing on a "Go to Jail" tile
+    const landedTile = board.getTile(wrapped);
+    const isGoToJail = landedTile && (
+      landedTile.type === 'go_to_jail' ||
+      (typeof landedTile.name === 'string' && (landedTile.name.trim().toLowerCase() === 'go to jail' || landedTile.name.trim().toLowerCase() === 'gotojail'))
+    );
+
+    if (isGoToJail) {
+      player.position = board.JAIL_TILE_ID;
+      player.inJail = true;
+      player.jailTurns = 0;
+      room.consecutiveDoubles = 0;
+      room.hasExtraTurn = false;
+      roll.authorizedMove = false;
+      room.clearRoll();
+      room.settledCardLanding = null;
+      persistRoom(room);
+      console.log(`🚨 Room ${roomId}: Player ${player.id} landed on GO TO JAIL — sent straight to JAIL!`);
+      const nextTurnId = room.beginTurn(io);
+      socket.to(roomId).emit('player:moved', {
+        playerId: player.id,
+        position: board.JAIL_TILE_ID,
+        from,
+        passedGo: false,
+        salary: 0,
+        rollSeq: roll.seq,
+        money: player.money,
+        inJail: true,
+        jailTurns: 0,
+        consecutiveDoubles: 0,
+        hasExtraTurn: false,
+        turnDeadline: room.turnDeadline,
+      });
+      if (typeof ack === 'function') {
+        ack({
+          ok: true,
+          position: board.JAIL_TILE_ID,
+          from,
+          passedGo: false,
+          salary: 0,
+          rollSeq: roll.seq,
+          money: player.money,
+          inJail: true,
+          jailTurns: 0,
+          consecutiveDoubles: 0,
+          hasExtraTurn: false,
+          turnDeadline: room.turnDeadline,
+          currentTurnPlayerId: nextTurnId,
+        });
+      }
+      return;
+    }
+
     player.position = wrapped;
     room.settledCardLanding = null;
 
@@ -2870,10 +2924,16 @@ io.on('connection', (socket) => {
     }
 
     if (player.inJail) {
+      player.position = board.JAIL_TILE_ID;
+      player.jailTurns = 0;
       room.consecutiveDoubles = 0;
       room.hasExtraTurn = false;
       room.pendingAction = null;
       room.settledCardLanding = null;
+      room.clearRoll();
+      persistRoom(room);
+      const nextId = room.beginTurn(io);
+      console.log(`🔒 Room ${roomId}: Player ${player.id} sent to JAIL by card — turn ended, now Player ${nextId}'s turn`);
     } else if (outcome.position !== outcome.fromPosition) {
       const rentMultiplier = outcome.card && Number.isFinite(outcome.card.rentMultiplier)
         ? outcome.card.rentMultiplier
@@ -3052,7 +3112,7 @@ io.on('connection', (socket) => {
         const nextJailTurns = (Number.isInteger(actor.jailTurns) ? actor.jailTurns : 0) + 1;
         actor.jailTurns = nextJailTurns;
         roll.authorizedMove = false;
-        roll.consumed = true;
+        roll.consumed = false;
 
         if (nextJailTurns >= 3) {
           // Third failed attempt: apply existing $100 forced-bail rule
@@ -3127,6 +3187,7 @@ io.on('connection', (socket) => {
           roll.consumed = true; // Third roll must not execute normal movement or landing effects
           roll.speeding = true;
           roll.hasExtraTurn = false;
+          room.clearRoll();
           persistRoom(room);
           console.log(`🚨 Room ${roomId}: Player ${actor.id} rolled 3 consecutive doubles (${roll.dice[0]} + ${roll.dice[1]}) — sent straight to JAIL for speeding!`);
           jailOutcome = {
@@ -3135,6 +3196,8 @@ io.on('connection', (socket) => {
             jailTurns: 0,
             position: board.JAIL_TILE_ID,
           };
+          const nextTurnId = room.beginTurn(io);
+          jailOutcome.currentTurnPlayerId = nextTurnId;
         } else {
           // 1st or 2nd double: extra roll granted!
           room.hasExtraTurn = true;
@@ -3263,6 +3326,22 @@ io.on('connection', (socket) => {
   socket.on('turn:ended', withRoom((room, roomId, data, ack) => {
     if (room.activeAuction) {
       return reject(ack, 'AUCTION_IN_PROGRESS', 'An auction is currently in progress.');
+    }
+
+    const { actor, error } = requireActor(room, ack);
+    if (error) return error;
+
+    if (room.currentTurnPlayerId !== actor.id) {
+      if (typeof ack === 'function') {
+        return ack({
+          ok: true,
+          currentTurnPlayerId: room.currentTurnPlayerId,
+          turnDeadline: room.turnDeadline,
+          consecutiveDoubles: 0,
+          hasExtraTurn: false,
+        });
+      }
+      return;
     }
 
     const gateError = turnGate(room, ack, data && data.playerId);
@@ -3774,6 +3853,10 @@ io.on('connection', (socket) => {
       return reject(ack, 'NOT_IN_JAIL', `Player ${actor.id} is not in jail.`);
     }
 
+    if (room.lastRoll && room.lastRoll.playerId === actor.id) {
+      return reject(ack, 'ALREADY_ROLLED', 'You cannot pay bail after attempting to roll this turn.');
+    }
+
     const bailCost = board.JAIL_BAIL_COST || 100;
     const currentMoney = Number.isFinite(actor.money) ? actor.money : 0;
     if (currentMoney < bailCost) {
@@ -3836,6 +3919,10 @@ io.on('connection', (socket) => {
 
     if (!actor.inJail) {
       return reject(ack, 'NOT_IN_JAIL', `Player ${actor.id} is not in jail.`);
+    }
+
+    if (room.lastRoll && room.lastRoll.playerId === actor.id) {
+      return reject(ack, 'ALREADY_ROLLED', 'You cannot pay bail after attempting to roll this turn.');
     }
 
     const cardsCount = Number.isInteger(actor.jailCards) ? actor.jailCards : 0;
