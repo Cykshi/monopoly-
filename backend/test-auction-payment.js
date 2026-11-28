@@ -370,6 +370,11 @@ const cleanup = async (roomId) => {
     (spoofBidTurn && spoofBidTurn.ok && spoofBidTurn.bidderId === turnId),
     `ack=${JSON.stringify(spoofBidTurn)}`);
 
+  // Non-turn player raises to $65 so turn player can place a legal counter-bid of $70 (not self-outbidding)
+  await emitAck(nonTurnClient, 'auction:bid', {
+    auction: { id: 'auc-reg-8', tileId: 15, currentBid: 65 },
+  });
+
   // Turn player places a legal counter-bid of $70
   const bidTurn8 = await emitAck(turnClient, 'auction:bid', {
     auction: { id: 'auc-reg-8', tileId: 15, currentBid: 70 },

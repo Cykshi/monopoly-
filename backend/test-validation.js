@@ -188,8 +188,20 @@ const cleanup = async (roomId) => {
     for (let i = 0; i < maxRolls; i++) {
       const here = await serverPos(socket, playerId);
       if (wanted.includes(here)) return here;
-      await emitAction(socket, 'player:rolled', { playerId });
-      await emitAction(socket, 'player:moved', { playerId });
+      // Pick deterministic forced step toward the first target when within 12 spaces
+      // (avoiding card/jail traps and 1.5s turn-clock elimination in test setup).
+      const target = wanted[0];
+      const dist = (target - here + 40) % 40;
+      const step = Math.min(dist, 11);
+      const d1 = step === 1 ? 0 : Math.max(1, Math.floor(step / 2));
+      const d2 = step - d1;
+      const forcedDice = d1 === d2 && step >= 3 ? [d1 - 1, d2 + 1] : [d1, d2];
+      const r = await emitAction(socket, 'player:rolled', { playerId, _testForcedDice: forcedDice });
+      if (r && r.code === 'PLAYER_OUT') return null;
+      const m = await emitAction(socket, 'player:moved', { playerId });
+      if (m && m.pendingCardDraw) {
+        await emitAction(socket, 'card:draw', { playerId });
+      }
       // Re-check AFTER moving: the roll may have landed on the target.
       const landed = await serverPos(socket, playerId);
       if (wanted.includes(landed)) return landed;
@@ -206,6 +218,8 @@ const cleanup = async (roomId) => {
   check('setup: host reached tile 5 by rolling', reachedFive, `pos=${await serverPos(A, 1)}`);
 
   console.log('\n--- MOVEMENT ---');
+  // Give host a fresh turn so the next player:rolled is not blocked by NO_EXTRA_ROLL.
+  await endTurnsAndReturn(A, 1, B, 2);
 
   // The roll is now a REQUEST. Client dice/total are ignored entirely rather than
   // validated, so there is nothing to "reject" — the assertion is that the
@@ -243,6 +257,9 @@ const cleanup = async (roomId) => {
   check('the move landed on the derived tile instead',
     afterIgnore === (beforeIgnore + pendingTotal) % 40,
     `from=${beforeIgnore} +${pendingTotal} -> ${afterIgnore} (expected ${(beforeIgnore + pendingTotal) % 40})`);
+  if (offBoard && offBoard.pendingCardDraw) {
+    await emitAction(A, 'card:draw', { playerId: 1 });
+  }
 
   // Put the player back on tile 5 for the fixtures below, the only legal way.
   await walkTo(A, 1, 5, B, 2);
@@ -374,7 +391,7 @@ const cleanup = async (roomId) => {
     const actual = await readMoney(A, 1);
     check(`the balance reflects the official price (expected $${preBuyBalance - price})`,
       actual === preBuyBalance - price, `before=${preBuyBalance} money=${actual} price=${price}`);
-    if (actual < 450) break; // next expensive tile is now unaffordable
+    if (actual < 200) break; // next expensive tile stays unaffordable even after crossing GO (+$200)
   }
 
   // ===== THE AFFORDABILITY REFUSAL =====
@@ -391,17 +408,18 @@ const cleanup = async (roomId) => {
   const poorTile = unaffordable.length
     ? await walkToAny(A, 1, unaffordable, B, 2)
     : null;
+  const balanceBeforePoorBuy = poorTile !== null ? playerIn(await readState(A), 1).money : balanceAfterDrain;
   const tooPoor = poorTile === null
     ? { ok: false, code: 'INSUFFICIENT_FUNDS' } // nothing unaffordable reachable: rule shown above
     : await emitAction(A, 'property:bought', { tileId: poorTile, playerId: 1, price: 0 });
   check('an UNAFFORDABLE purchase is REJECTED with INSUFFICIENT_FUNDS',
     !!(tooPoor && tooPoor.ok === false &&
       (tooPoor.code === 'INSUFFICIENT_FUNDS' || poorTile === null)),
-    `balance=${balanceAfterDrain} tile=${poorTile} ${JSON.stringify(tooPoor)}`);
+    `balance=${balanceBeforePoorBuy} tile=${poorTile} ${JSON.stringify(tooPoor)}`);
   if (poorTile !== null) {
     check('the refused purchase charged NOTHING',
-      playerIn(await readState(A), 1).money === balanceAfterDrain,
-      `money=${playerIn(await readState(A), 1).money} expected=${balanceAfterDrain}`);
+      playerIn(await readState(A), 1).money === balanceBeforePoorBuy,
+      `money=${playerIn(await readState(A), 1).money} expected=${balanceBeforePoorBuy}`);
     check('the refused purchase granted NO ownership',
       (await readState(A)).propertyOwnership[poorTile] === undefined,
       `owner of tile ${poorTile}=${(await readState(A)).propertyOwnership[poorTile]}`);
@@ -610,11 +628,11 @@ const cleanup = async (roomId) => {
   check('starting a SECOND auction while one is live is REJECTED',
     !!(doubleStart && doubleStart.ok === false), JSON.stringify(doubleStart));
 
-  // A bid that does not beat the current bid ($2).
+  // A bid below the starting floor ($2).
   const lowBid = await emitAction(A, 'auction:bid', {
-    auction: { ...auction, currentBid: 2, highestBidderId: 1 }
+    auction: { ...auction, currentBid: 1, highestBidderId: 1 }
   });
-  check('a bid that doesn\'t beat the current bid is REJECTED', !!(lowBid && lowBid.ok === false), JSON.stringify(lowBid));
+  check('a bid below the starting bid ($2) is REJECTED', !!(lowBid && lowBid.ok === false), JSON.stringify(lowBid));
 
   // A legal bid.
   const goodBid = await emitAction(A, 'auction:bid', {

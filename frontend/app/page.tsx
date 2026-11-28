@@ -3354,15 +3354,32 @@ export default function GameBoard() {
         }
 
         const houses = propertyHouses[tile.id] || 0;
-        const rent = PROPERTY_TYPES.has(tile.type)
+        const isFullMonopoly =
+          PROPERTY_TYPES.has(tile.type) &&
+          houses === 0 &&
+          BOARD_TILES.filter((t) => t.type === tile.type).every((t) => propertyOwnership[t.id] === ownerId);
+        const baseRent = PROPERTY_TYPES.has(tile.type)
           ? calculateRent(tile, houses)
           : calculateUtilityRent(tile, ownerId);
+        const rent = isFullMonopoly ? baseRent * 2 : baseRent;
 
         if (broadcast && socketRef.current?.connected) {
           socketRef.current.emit(
             "rent:paid",
-            { payerId: playerId, ownerId, tileId: tile.id, actionId: newActionId() },
-            (res: { ok: boolean; isBankrupt?: boolean; paid?: number; amount?: number; payerMoney?: number; ownerMoney?: number; propertyOwnership?: Record<number, number>; error?: string } | null) => {
+            {
+              payerId: playerId,
+              ownerId,
+              tileId: tile.id,
+              allowLiquidation: player.money < rent && enableMortgage,
+              actionId: newActionId(),
+            },
+            (res: { ok: boolean; code?: string; owed?: number; shortfall?: number; isBankrupt?: boolean; paid?: number; amount?: number; payerMoney?: number; ownerMoney?: number; propertyOwnership?: Record<number, number>; error?: string } | null) => {
+              if (res && res.ok === false && res.code === "INSUFFICIENT_FUNDS_LIQUIDATE") {
+                addLog(
+                  `⚠️ You owe $${res.owed ?? rent} rent to ${owner?.name} (short by $${res.shortfall ?? Math.max(0, rent - player.money)}). Sell houses or mortgage properties to raise cash!`
+                );
+                return;
+              }
               if (res && res.ok && res.isBankrupt) {
                 declareBankruptcy(playerId, ownerId);
               }
@@ -3905,11 +3922,12 @@ export default function GameBoard() {
 
   // ================= TRADE & NEGOTIATION HANDLERS =================
   const openCreateTradeModal = (targetPlayerId?: number) => {
-    if (!currentPlayer || alivePlayers.length <= 1) return;
+    const actor = myPlayer || currentPlayer;
+    if (!actor || alivePlayers.length <= 1) return;
     const defaultTarget =
-      targetPlayerId && targetPlayerId !== currentPlayer.id
+      targetPlayerId && targetPlayerId !== actor.id
         ? targetPlayerId
-        : alivePlayers.find((p) => p.id !== currentPlayer.id)?.id || null;
+        : alivePlayers.find((p) => p.id !== actor.id)?.id || null;
 
     setTradeDraftTargetId(defaultTarget);
     setTradeDraftOfferedMoney(0);
@@ -3921,7 +3939,8 @@ export default function GameBoard() {
   };
 
   const handleSendTrade = () => {
-    if (!currentPlayer || !tradeDraftTargetId) return;
+    const actor = myPlayer || currentPlayer;
+    if (!actor || !tradeDraftTargetId) return;
     const targetPlayer = players.find((p) => p.id === tradeDraftTargetId);
     if (!targetPlayer) return;
 
@@ -3935,7 +3954,7 @@ export default function GameBoard() {
       return;
     }
 
-    if (currentPlayer.money < tradeDraftOfferedMoney) {
+    if (actor.money < tradeDraftOfferedMoney) {
       addLog(`⚠️ You don't have $${tradeDraftOfferedMoney.toLocaleString()} to offer.`);
       return;
     }
@@ -3946,9 +3965,10 @@ export default function GameBoard() {
     }
 
     if (negotiatingTradeId) {
+      const previousTrade = trades.find((t) => t.id === negotiatingTradeId) || null;
       const updatedTrade: TradeProposal = {
         id: negotiatingTradeId,
-        initiatorId: currentPlayer.id,
+        initiatorId: actor.id,
         targetId: tradeDraftTargetId,
         initiatorMoney: tradeDraftOfferedMoney,
         targetMoney: tradeDraftRequestedMoney,
@@ -3956,16 +3976,23 @@ export default function GameBoard() {
         targetPropertyIds: tradeDraftRequestedPropIds,
         status: "pending",
         createdAt: Date.now(),
-        lastModifiedBy: currentPlayer.id,
+        lastModifiedBy: actor.id,
       };
 
       setTrades((prev) => prev.map((t) => (t.id === negotiatingTradeId ? updatedTrade : t)));
-      socketRef.current?.emit("trade:updated", updatedTrade);
-      addLog(`🔄 ${currentPlayer.name} sent a counter-offer to ${targetPlayer.name}!`);
+      socketRef.current?.emit("trade:updated", updatedTrade, (res: { ok?: boolean; error?: string } | null) => {
+        if (res && res.ok === false) {
+          if (previousTrade) {
+            setTrades((prev) => prev.map((t) => (t.id === updatedTrade.id ? previousTrade : t)));
+          }
+          addLog(`⚠️ Trade counter-offer rejected: ${res.error || "Invalid trade."}`);
+        }
+      });
+      addLog(`🔄 ${actor.name} sent a counter-offer to ${targetPlayer.name}!`);
     } else {
       const newTrade: TradeProposal = {
         id: `trade-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-        initiatorId: currentPlayer.id,
+        initiatorId: actor.id,
         targetId: tradeDraftTargetId,
         initiatorMoney: tradeDraftOfferedMoney,
         targetMoney: tradeDraftRequestedMoney,
@@ -3973,12 +4000,17 @@ export default function GameBoard() {
         targetPropertyIds: tradeDraftRequestedPropIds,
         status: "pending",
         createdAt: Date.now(),
-        lastModifiedBy: currentPlayer.id,
+        lastModifiedBy: actor.id,
       };
 
       setTrades((prev) => [newTrade, ...prev]);
-      socketRef.current?.emit("trade:created", newTrade);
-      addLog(`🤝 ${currentPlayer.name} proposed a trade to ${targetPlayer.name}!`);
+      socketRef.current?.emit("trade:created", newTrade, (res: { ok?: boolean; error?: string } | null) => {
+        if (res && res.ok === false) {
+          setTrades((prev) => prev.filter((t) => t.id !== newTrade.id));
+          addLog(`⚠️ Trade offer rejected: ${res.error || "Invalid trade."}`);
+        }
+      });
+      addLog(`🤝 ${actor.name} proposed a trade to ${targetPlayer.name}!`);
     }
 
     setActiveTradeModal(null);

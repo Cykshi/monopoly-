@@ -3476,9 +3476,12 @@ io.on('connection', (socket) => {
       return reject(ack, 'CARDS_DISABLED', 'Movement cards are disabled in this game.');
     }
 
-    // Each player only holds one movement card; prevent infinite reuse.
-    if (actor.hasSkillCard === false) {
-      return reject(ack, 'NO_SKILL_CARD', 'You have already used your movement card.');
+    const movement = data && data.movement;
+    // Bounded to a real card value: a whole number of tiles on a six-sided
+    // board. The old check only required "a non-zero integer", so a card could
+    // claim to move 400 tiles.
+    if (!Number.isInteger(movement) || movement < 1 || movement > 6) {
+      return reject(ack, 'BAD_MOVEMENT', 'Movement card must move 1-6 whole tiles.');
     }
 
     // Movement cards cannot be played while in jail.
@@ -3486,17 +3489,14 @@ io.on('connection', (socket) => {
       return reject(ack, 'IN_JAIL', `Player ${actor.id} is in jail and cannot use movement cards.`);
     }
 
+    // Each player only holds one movement card; prevent infinite reuse.
+    if (actor.hasSkillCard === false) {
+      return reject(ack, 'NO_SKILL_CARD', 'You have already used your movement card.');
+    }
+
     // Cannot use a movement card after already rolling dice in this turn.
     if (room.hasRolledThisTurn && !room.hasExtraTurn) {
       return reject(ack, 'ALREADY_ROLLED', 'You have already rolled this turn.');
-    }
-
-    const movement = data && data.movement;
-    // Bounded to a real card value: a whole number of tiles on a six-sided
-    // board. The old check only required "a non-zero integer", so a card could
-    // claim to move 400 tiles.
-    if (!Number.isInteger(movement) || movement < 1 || movement > 6) {
-      return reject(ack, 'BAD_MOVEMENT', 'Movement card must move 1-6 whole tiles.');
     }
 
     // One card at a time, same rule as one roll at a time: an unspent card move
@@ -4080,6 +4080,11 @@ io.on('connection', (socket) => {
       return reject(ack, 'NOT_IN_JAIL', `Player ${actor.id} is not in jail.`);
     }
 
+    const alreadyRolledInJail = Boolean(room.lastRoll && room.lastRoll.playerId === actor.id);
+    if (alreadyRolledInJail) {
+      return reject(ack, 'ALREADY_ROLLED', 'You have already rolled this turn. Pay bail before rolling on your next turn.');
+    }
+
     const bailCost = board.JAIL_BAIL_COST || 100;
     const currentMoney = Number.isFinite(actor.money) ? actor.money : 0;
     if (currentMoney < bailCost) {
@@ -4142,6 +4147,11 @@ io.on('connection', (socket) => {
 
     if (!actor.inJail) {
       return reject(ack, 'NOT_IN_JAIL', `Player ${actor.id} is not in jail.`);
+    }
+
+    const alreadyRolledInJail = Boolean(room.lastRoll && room.lastRoll.playerId === actor.id);
+    if (alreadyRolledInJail) {
+      return reject(ack, 'ALREADY_ROLLED', 'You have already rolled this turn. Use your Jail Free card before rolling on your next turn.');
     }
 
     const cardsCount = Number.isInteger(actor.jailCards) ? actor.jailCards : 0;
@@ -5079,12 +5089,20 @@ io.on('connection', (socket) => {
       return reject(ack, 'ALREADY_PASSED', `Player ${bidderId} already passed on this auction.`);
     }
 
+    if (live.highestBidderId === bidderId) {
+      return reject(ack, 'ALREADY_HIGHEST_BIDDER', 'You are already the highest bidder.');
+    }
+
     const newBid = Number(incoming.currentBid);
     if (!Number.isFinite(newBid)) {
       return reject(ack, 'BAD_BID', `Bid ${incoming.currentBid} is not a number.`);
     }
-    if (newBid <= Number(live.currentBid)) {
-      return reject(ack, 'BID_TOO_LOW', `Bid $${newBid} must exceed the current bid $${live.currentBid}.`);
+    // Before any bid is placed (highestBidderId === null), allow matching the
+    // starting bid (e.g. $2). Once a bid exists, new bids must strictly exceed it.
+    const currentFloor = Number(live.currentBid) || 0;
+    const isOpeningBid = live.highestBidderId === null || live.highestBidderId === undefined;
+    if (isOpeningBid ? (newBid < Math.max(1, currentFloor)) : (newBid <= currentFloor)) {
+      return reject(ack, 'BID_TOO_LOW', `Bid $${newBid} must ${isOpeningBid ? 'be at least' : 'exceed'} the current bid $${currentFloor}.`);
     }
     // Affordability is checked against the SERVER's balance for the real bidder.
     // Zero is a real balance: the old `money > 0` guard skipped the check for a

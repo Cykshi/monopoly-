@@ -103,6 +103,9 @@ async function setupRoom() {
 
   await emitAck(A, 'player:identify', { roomId, token: tokenA, playerId: 1 });
   await emitAck(B, 'player:identify', { roomId, token: bJoin.token, playerId: 2 });
+  // Disable mandatory auction decisions in this roll-mechanics suite so random
+  // landings on unowned properties don't block turn:ended with DECISION_PENDING.
+  await emitAck(A, 'room:update-settings', { settings: { enableAuction: false } });
 
   const opening = await emitAck(A, 'player:rolled', { playerId: 1 });
 
@@ -154,6 +157,16 @@ async function setupRoom() {
 
   // ================= FAKE DICE ARE IGNORED =================
   console.log('\n=== CLIENT-SUPPLIED DICE ARE IGNORED ===');
+  if (teleport && teleport.pendingCardDraw) {
+    await emitAck(R.A, 'card:draw', { playerId: 1, actionId: newActionId(), _testForcedRoll: 5 });
+  }
+  if (R.opening && R.opening.isDoubles) {
+    // Consume extra roll if random opening dice happened to be doubles
+    const extra = await emitAck(R.A, 'player:rolled', { playerId: 1, _testForcedDice: [1, 3] });
+    if (extra && extra.ok) {
+      await emitAck(R.A, 'player:moved', { playerId: 1, actionId: newActionId() });
+    }
+  }
   await emitAck(R.A, 'turn:ended', { playerId: 1 });
 
   // Player 2 claims [6,6]. The server must roll its own dice.
@@ -186,6 +199,16 @@ async function setupRoom() {
 
   // ================= FAKE TOTAL IS IGNORED =================
   console.log('\n=== A CLIENT-SUPPLIED TOTAL IS IGNORED ===');
+  if (p2Move && p2Move.pendingCardDraw) {
+    await emitAck(R.B, 'card:draw', { playerId: 2, actionId: newActionId(), _testForcedRoll: 5 });
+  }
+  if (fakeRoll && fakeRoll.isDoubles) {
+    const extra2 = await emitAck(R.B, 'player:rolled', { playerId: 2, _testForcedDice: [1, 3] });
+    if (extra2 && extra2.ok) {
+      const em2 = await emitAck(R.B, 'player:moved', { playerId: 2, actionId: newActionId() });
+      if (em2 && em2.pendingCardDraw) await emitAck(R.B, 'card:draw', { playerId: 2, actionId: newActionId() });
+    }
+  }
   await emitAck(R.B, 'turn:ended', { playerId: 2 });
   const totalLie = await emitAck(R.A, 'player:rolled', {
     playerId: 1, dice: [1, 1], total: 999,
@@ -209,6 +232,16 @@ async function setupRoom() {
   check('the ack reports where the server put the player',
     !!(deriveMove && deriveMove.ok && deriveMove.position === afterDerive),
     `ack=${JSON.stringify(deriveMove)}`);
+  if (deriveMove && deriveMove.pendingCardDraw) {
+    await emitAck(R.A, 'card:draw', { playerId: 1, actionId: newActionId(), _testForcedRoll: 5 });
+  }
+  if (totalLie && totalLie.isDoubles) {
+    const extra1 = await emitAck(R.A, 'player:rolled', { playerId: 1, _testForcedDice: [1, 3] });
+    if (extra1 && extra1.ok) {
+      const em1 = await emitAck(R.A, 'player:moved', { playerId: 1, actionId: newActionId() });
+      if (em1 && em1.pendingCardDraw) await emitAck(R.A, 'card:draw', { playerId: 1, actionId: newActionId() });
+    }
+  }
 
   // ================= SALARY ON PASSING GO IS SERVER-SIDE =================
   // The move handler computed `passedGo` and told the client about it, but never
@@ -233,6 +266,9 @@ async function setupRoom() {
     const mv = await emitAck(R.A, 'player:moved', { playerId: 1, actionId: newActionId() });
     const after = await posOf(R.A, 1);
     if (!mv || !mv.ok) continue;
+    if (mv.pendingCardDraw) {
+      await emitAck(R.A, 'card:draw', { playerId: 1, actionId: newActionId(), _testForcedRoll: 5 });
+    }
 
     if (mv.passedGo === true) {
       sawSalary = true;
@@ -285,6 +321,9 @@ async function setupRoom() {
       check('an ordinary move lands on the derived tile',
         now === expected, `from=${cur} +${r.total} -> ${now} (expected ${expected})`);
     }
+    if (mv && mv.pendingCardDraw) {
+      await emitAck(R.A, 'card:draw', { playerId: 1, actionId: newActionId(), _testForcedRoll: 5 });
+    }
   }
   check('wrapping was exercised at least once', sawWrap, wrapDetail);
 
@@ -312,6 +351,9 @@ async function setupRoom() {
   check('the second move did not change the position',
     (await posOf(R.A, 1)) === posAfterMv1,
     `position=${await posOf(R.A, 1)} expected=${posAfterMv1}`);
+  if (mv1 && mv1.pendingCardDraw) {
+    await emitAck(R.A, 'card:draw', { playerId: 1, actionId: newActionId(), _testForcedRoll: 5 });
+  }
 
   // The existing transport-level replay guard must still apply.
   await emitAck(R.A, 'turn:ended', { playerId: 1 });
@@ -323,6 +365,9 @@ async function setupRoom() {
   check('the existing actionId replay guard still applies to movement',
     !!(rep1 && rep1.ok && rep2 && rep2.ok === false && rep2.code === 'DUPLICATE_ACTION'),
     `first=${JSON.stringify(rep1)} second=${JSON.stringify(rep2)}`);
+  if (rep1 && rep1.pendingCardDraw) {
+    await emitAck(R.A, 'card:draw', { playerId: 1, actionId: newActionId(), _testForcedRoll: 5 });
+  }
 
   // ================= ANOTHER PLAYER'S ROLL =================
   console.log('\n=== A PLAYER CANNOT SPEND ANOTHER PLAYER\'S ROLL ===');

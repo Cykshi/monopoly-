@@ -267,9 +267,58 @@ async function cleanup() {
   }
 
   // -------------------------------------------------------------------------
-  // 5. Frontend wiring checks
+  // 5. Auction rules ($2 opening bid & no self-outbid) + Jail post-roll bail block
   // -------------------------------------------------------------------------
-  console.log('\n--- 5. Frontend sidebar & chat wiring checks ---');
+  console.log('\n--- 5. Auction opening bid / self-outbid & jail post-roll bail block ---');
+  {
+    const A = track(await connect());
+    const B = track(await connect());
+    const c = await emitAck(A, 'room:create', { name: 'Alice' });
+    const j = await emitAck(B, 'room:join', { roomId: c.roomId, name: 'Bob' });
+    await emitAck(A, 'player:identify', { roomId: c.roomId, token: c.token, playerId: 1, name: 'Alice' });
+    await emitAck(B, 'player:identify', { roomId: c.roomId, token: j.token, playerId: 2, name: 'Bob' });
+    await emitAck(A, 'game:start', { _testStartingPlayerId: 1 });
+
+    // Start auction with currentBid: 2, highestBidderId: null
+    const aucId = `auc-open-${Date.now()}`;
+    await emitAck(A, 'auction:start', { playerId: 1, auction: { id: aucId, tileId: 1, currentBid: 2 } });
+
+    // Opening bid of $2 must be ACCEPTED
+    const openBid = await emitAck(B, 'auction:bid', { auction: { id: aucId, tileId: 1, currentBid: 2 } });
+    check('auction accepts $2 opening bid when no bids exist yet',
+      openBid?.ok === true && openBid?.currentBid === 2 && openBid?.bidderId === 2,
+      JSON.stringify(openBid));
+
+    // Leading bidder B cannot outbid themselves
+    const selfBid = await emitAck(B, 'auction:bid', { auction: { id: aucId, tileId: 1, currentBid: 5 } });
+    check('current highest bidder cannot outbid themselves (ALREADY_HIGHEST_BIDDER)',
+      selfBid?.ok === false && selfBid?.code === 'ALREADY_HIGHEST_BIDDER',
+      JSON.stringify(selfBid));
+
+    // End auction cleanly
+    await emitAck(A, 'auction:end', { auction: { id: aucId }, actionId: aid() });
+
+    // Send Alice to jail via 3 consecutive doubles
+    await emitAck(A, 'player:rolled', { playerId: 1, _testForcedDice: [1, 1] });
+    await emitAck(A, 'player:moved', { playerId: 1, actionId: aid() });
+    await emitAck(A, 'player:rolled', { playerId: 1, _testForcedDice: [2, 2] });
+    await emitAck(A, 'player:moved', { playerId: 1, actionId: aid() });
+    await emitAck(A, 'player:rolled', { playerId: 1, _testForcedDice: [3, 3] }); // speeding -> jail, turn advances to B
+    await emitAck(B, 'turn:ended', { playerId: 2 });
+
+    // On Alice's jail turn, she rolls non-doubles [1, 2] and fails to escape
+    await emitAck(A, 'player:rolled', { playerId: 1, _testForcedDice: [1, 2] });
+    // Attempting to pay bail AFTER rolling in the same turn must be rejected
+    const lateBail = await emitAck(A, 'jail:pay-bail', { playerId: 1, actionId: aid() });
+    check('jail:pay-bail rejected after already rolling on the same turn (ALREADY_ROLLED)',
+      lateBail?.ok === false && lateBail?.code === 'ALREADY_ROLLED',
+      JSON.stringify(lateBail));
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. Frontend wiring checks
+  // -------------------------------------------------------------------------
+  console.log('\n--- 6. Frontend sidebar, chat, trade & rent wiring checks ---');
   {
     const pageSrc = fs.readFileSync(path.join(__dirname, '../frontend/app/page.tsx'), 'utf8');
     check('Left Sidebar uses sidebarPlayer (myPlayer || players[0]) instead of hardcoded players[0]',
@@ -280,6 +329,12 @@ async function cleanup() {
       pageSrc.includes('const sender = myPlayer || currentPlayer || players[0];'));
     check('chat:message listener deduplicates echoed messages by id',
       pageSrc.includes('prev.some((m) => m.id === normalizedMsg.id)'));
+    check('handleSendTrade uses myPlayer and rolls back rejected trades via server ack',
+      pageSrc.includes('const actor = myPlayer || currentPlayer;') &&
+      pageSrc.includes('setTrades((prev) => prev.filter((t) => t.id !== newTrade.id))'));
+    check('frontend rent:paid passes allowLiquidation and doubles unimproved monopoly rent',
+      pageSrc.includes('allowLiquidation: player.money < rent && enableMortgage') &&
+      pageSrc.includes('const rent = isFullMonopoly ? baseRent * 2 : baseRent;'));
   }
 
   console.log(`\n${total - failed}/${total} checks passed\n`);
