@@ -90,6 +90,7 @@ export interface PlayerRestoreState {
   settings?: RestoredRoomSettings;
   consecutiveDoubles?: number;
   hasExtraTurn?: boolean;
+  hasRolledThisTurn?: boolean;
   // Only populated for the player who owns the pending decision; null for all others.
   pendingAction?: RestoredPendingAction | null;
   // Whether the server considers the game started. Durable server fact, used to
@@ -129,6 +130,7 @@ export interface ComputedRestoredState<
   settings: RestoredRoomSettings | null;
   consecutiveDoubles: number;
   hasExtraTurn: boolean;
+  hasRolledThisTurn: boolean;
   pendingAction: RestoredPendingAction | null;
   isGameStarted: boolean;
   isGameOver: boolean;
@@ -175,6 +177,7 @@ export function computeRestoredState<
     settings: p.settings ?? null,
     consecutiveDoubles: typeof p.consecutiveDoubles === "number" ? p.consecutiveDoubles : 0,
     hasExtraTurn: Boolean(p.hasExtraTurn),
+    hasRolledThisTurn: Boolean(p.hasRolledThisTurn),
     // Strictly scope pendingAction to the reconnecting player's own seat —
     // another player's pending buy/auction decision is NEVER adopted.
     pendingAction:

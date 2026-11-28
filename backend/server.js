@@ -611,7 +611,8 @@ class GameRoom {
       currentTurnPlayerId: nextId,
       turnDeadline: deadline,
       consecutiveDoubles: 0,
-      hasExtraTurn: false
+      hasExtraTurn: false,
+      hasRolledThisTurn: false
     });
     return nextId;
   }
@@ -1284,6 +1285,7 @@ function serializeRoomState(room, viewerPlayerId = null) {
     settings: room.settings ?? { ...DEFAULT_ROOM_SETTINGS },
     consecutiveDoubles: room.consecutiveDoubles ?? 0,
     hasExtraTurn: room.hasExtraTurn === true,
+    hasRolledThisTurn: Boolean(room.lastRoll && room.lastRoll.playerId === room.currentTurnPlayerId),
     // When the current turn times out (epoch ms), so the UI countdown is driven
     // by the server's clock rather than a client-side guess.
     turnDeadline: room.turnDeadline,
@@ -1350,6 +1352,7 @@ function serializePlayerState(room, player) {
     settings: room.settings ?? { ...DEFAULT_ROOM_SETTINGS },
     consecutiveDoubles: room.consecutiveDoubles ?? 0,
     hasExtraTurn: room.hasExtraTurn === true,
+    hasRolledThisTurn: Boolean(room.lastRoll && room.lastRoll.playerId === room.currentTurnPlayerId),
     pot: room.pot ?? 0,
     restHousePot: room.pot ?? 0,
     // Only expose a pending decision prompt to the player who owns it — never

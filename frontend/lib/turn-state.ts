@@ -24,6 +24,7 @@ export interface TurnControlsParams {
   hasExtraTurn?: boolean;
   consecutiveDoubles?: number;
   hasPendingDecision?: boolean;
+  hasRolledThisTurn?: boolean;
 }
 
 export interface TurnControlsResult {
@@ -48,6 +49,7 @@ export function computeTurnControls(params: TurnControlsParams): TurnControlsRes
     hasExtraTurn = false,
     consecutiveDoubles = 0,
     hasPendingDecision = false,
+    hasRolledThisTurn,
   } = params;
 
   if (!isMyTurn) {
@@ -78,9 +80,72 @@ export function computeTurnControls(params: TurnControlsParams): TurnControlsRes
   }
 
   // Active player's turn
-  if (gamePhase === "YOUR TURN" || gamePhase === "ROLLING..." || gamePhase === "MOVING...") {
-    const canRoll = !isRolling && !isMoving && !hasWinner && !hasPendingDecision && gamePhase === "YOUR TURN";
-    const badgeText = (consecutiveDoubles > 0 && gamePhase === "YOUR TURN")
+  if (isRolling || isMoving || gamePhase === "ROLLING..." || gamePhase === "MOVING...") {
+    return {
+      canRoll: false,
+      canEndTurn: false,
+      showRollButton: true,
+      showEndTurnButton: false,
+      showWaitingState: false,
+      badgeText: isRolling ? "ROLLING..." : isMoving ? "MOVING..." : gamePhase,
+      waitingText: "",
+    };
+  }
+
+  if (hasPendingDecision) {
+    return {
+      canRoll: false,
+      canEndTurn: false,
+      showRollButton: false,
+      showEndTurnButton: false,
+      showWaitingState: false,
+      badgeText: gamePhase,
+      waitingText: "⏳ Resolving...",
+    };
+  }
+
+  // Authoritative server roll state takes precedence over local gamePhase whenever provided:
+  // - hasRolledThisTurn === false -> fresh turn, MUST show Roll (never End Turn)
+  // - hasRolledThisTurn === true && hasExtraTurn -> earned doubles extra roll
+  // - hasRolledThisTurn === true && !hasExtraTurn -> turn actions done, MUST show End Turn
+  if (hasRolledThisTurn === false) {
+    return {
+      canRoll: !hasWinner,
+      canEndTurn: false,
+      showRollButton: true,
+      showEndTurnButton: false,
+      showWaitingState: false,
+      badgeText: consecutiveDoubles > 0 ? `DOUBLES x${consecutiveDoubles}! ROLL AGAIN` : "YOUR TURN",
+      waitingText: "",
+    };
+  }
+
+  if (hasRolledThisTurn === true) {
+    if (hasExtraTurn) {
+      return {
+        canRoll: !hasWinner,
+        canEndTurn: false,
+        showRollButton: true,
+        showEndTurnButton: false,
+        showWaitingState: false,
+        badgeText: consecutiveDoubles > 0 ? `DOUBLES x${consecutiveDoubles}! ROLL AGAIN` : "DOUBLES! ROLL AGAIN",
+        waitingText: "",
+      };
+    }
+    return {
+      canRoll: false,
+      canEndTurn: !hasWinner,
+      showRollButton: false,
+      showEndTurnButton: true,
+      showWaitingState: false,
+      badgeText: "END TURN",
+      waitingText: "",
+    };
+  }
+
+  if (gamePhase === "YOUR TURN") {
+    const canRoll = !hasWinner;
+    const badgeText = consecutiveDoubles > 0
       ? `DOUBLES x${consecutiveDoubles}! ROLL AGAIN`
       : gamePhase;
     return {
@@ -94,20 +159,8 @@ export function computeTurnControls(params: TurnControlsParams): TurnControlsRes
     };
   }
 
-  // ACTION or END TURN phase
-  if (hasPendingDecision) {
-    return {
-      canRoll: false,
-      canEndTurn: false,
-      showRollButton: false,
-      showEndTurnButton: false,
-      showWaitingState: false,
-      badgeText: gamePhase,
-      waitingText: "⏳ Resolving...",
-    };
-  }
-
-  const canRollAgain = !hasWinner && !isRolling && !isMoving && hasExtraTurn;
+  // ACTION or END TURN phase (fallback when hasRolledThisTurn is omitted)
+  const canRollAgain = !hasWinner && hasExtraTurn;
   const canEndTurn = !hasWinner && (gamePhase === "ACTION" || gamePhase === "END TURN") && !hasExtraTurn;
   const badgeText = hasExtraTurn
     ? (consecutiveDoubles > 0 ? `DOUBLES x${consecutiveDoubles}! ROLL AGAIN` : "DOUBLES! ROLL AGAIN")

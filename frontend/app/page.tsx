@@ -522,6 +522,7 @@ const getPendingInvitationCode = (): string | null => getLandingSessionResolutio
 export default function GameBoard() {
   const socketRef = useRef<Socket | null>(null);
   const moveTimeoutRef = useRef<number | null>(null);
+  const remoteMoveTimeoutRef = useRef<number | null>(null);
 
   // Unique id for ONE mutating action, so the server can tell a retry from a new
   // action. The server records every id it has applied (GameRoom.claimAction)
@@ -700,9 +701,10 @@ export default function GameBoard() {
   // can start with any count from 2 up to this, and once this many players have
   // joined the server refuses further joins. Enforced server-side too.
   const [maxPlayers, setMaxPlayers] = useState(6);
-  // Authoritative doubles state
+  // Authoritative doubles & per-turn roll state
   const [consecutiveDoubles, setConsecutiveDoubles] = useState(0);
   const [hasExtraTurn, setHasExtraTurn] = useState(false);
+  const [hasRolledThisTurn, setHasRolledThisTurn] = useState(false);
   // Turn Timer state. The AUTHORITATIVE clock lives on the server now: the
   // client only renders a countdown derived from the deadline the server sends
   // (in room:joined / turn:changed). turnTimeLeft is a display value; the client
@@ -858,6 +860,9 @@ export default function GameBoard() {
     setServerGameStarted(true);
     if (!isRollingRef.current && !isMovingRef.current) {
       setGamePhase("YOUR TURN");
+      setHasRolledThisTurn(false);
+      setHasExtraTurn(false);
+      setConsecutiveDoubles(0);
     }
 
     if (normalized.players) {
@@ -1176,6 +1181,7 @@ export default function GameBoard() {
     setActiveAuction(next.activeAuction as AuctionState | null);
     if (typeof next.consecutiveDoubles === "number") setConsecutiveDoubles(next.consecutiveDoubles);
     if (typeof next.hasExtraTurn === "boolean") setHasExtraTurn(next.hasExtraTurn);
+    if (typeof next.hasRolledThisTurn === "boolean") setHasRolledThisTurn(next.hasRolledThisTurn);
     if (next.myPlayerId !== null) updateMyPlayerId(next.myPlayerId);
     // Refresh/reconnect must NEVER leak another player's card or pending purchase modal.
     setPrivateCardModal(null);
@@ -1209,7 +1215,7 @@ export default function GameBoard() {
     // countdown immediately, rather than waiting for the next turn:changed.
     if (next.turnDeadline !== null) setTurnDeadline(next.turnDeadline);
     if (next.isGameStarted) {
-      setGamePhase("YOUR TURN");
+      setGamePhase(next.hasRolledThisTurn ? (next.hasExtraTurn ? "ACTION" : "END TURN") : "YOUR TURN");
     }
     setIsRolling(false);
     setIsMoving(false);
@@ -1289,6 +1295,9 @@ export default function GameBoard() {
     }
     if (typeof next.consecutiveDoubles === "number") setConsecutiveDoubles(next.consecutiveDoubles);
     if (typeof next.hasExtraTurn === "boolean") setHasExtraTurn(next.hasExtraTurn);
+    if (typeof next.hasRolledThisTurn === "boolean" && !isRollingRef.current && !isMovingRef.current) {
+      setHasRolledThisTurn(next.hasRolledThisTurn);
+    }
     setActiveAuction(next.activeAuction as AuctionState | null);
     if (next.turnDeadline !== null) setTurnDeadline(next.turnDeadline);
     // deliberately NOT touching myPlayerId or isGameStarted here — this is a
@@ -1327,6 +1336,15 @@ export default function GameBoard() {
     setShowPrivateCardPopup(false);
     setConsecutiveDoubles(0);
     setHasExtraTurn(false);
+    setHasRolledThisTurn(false);
+    if (moveTimeoutRef.current !== null) {
+      window.clearTimeout(moveTimeoutRef.current);
+      moveTimeoutRef.current = null;
+    }
+    if (remoteMoveTimeoutRef.current !== null) {
+      window.clearTimeout(remoteMoveTimeoutRef.current);
+      remoteMoveTimeoutRef.current = null;
+    }
     setSessionToken(null);
     sessionTokenRef.current = null;
     // Identity choices, so the picker starts clean.
@@ -1462,8 +1480,11 @@ export default function GameBoard() {
     };
 
     newSocket.on("player:moved", (data: PlayerMovedEvent) => {
-      if (typeof data.consecutiveDoubles === "number") setConsecutiveDoubles(data.consecutiveDoubles);
-      if (typeof data.hasExtraTurn === "boolean") setHasExtraTurn(data.hasExtraTurn);
+      const activeId = playersRef.current.find((p) => p.isCurrentPlayer)?.id ?? null;
+      if (data.playerId === activeId) {
+        if (typeof data.consecutiveDoubles === "number") setConsecutiveDoubles(data.consecutiveDoubles);
+        if (typeof data.hasExtraTurn === "boolean") setHasExtraTurn(data.hasExtraTurn);
+      }
       setPlayers((prev) =>
         prev.map((p) =>
           p.id === data.playerId
@@ -1611,8 +1632,11 @@ export default function GameBoard() {
     // only dice the client ever sees now (rollDice no longer rolls locally).
     newSocket.on("player:rolled", (data: { playerId?: number; dice?: [number, number]; total?: number; seq?: number; isDoubles?: boolean; consecutiveDoubles?: number; hasExtraTurn?: boolean; speeding?: boolean; inJail?: boolean; jailTurns?: number }) => {
       if (!data || !Array.isArray(data.dice) || data.dice.length !== 2) return;
-      if (typeof data.consecutiveDoubles === "number") setConsecutiveDoubles(data.consecutiveDoubles);
-      if (typeof data.hasExtraTurn === "boolean") setHasExtraTurn(data.hasExtraTurn);
+      const activeId = playersRef.current.find((p) => p.isCurrentPlayer)?.id ?? null;
+      if (data.playerId === activeId) {
+        if (typeof data.consecutiveDoubles === "number") setConsecutiveDoubles(data.consecutiveDoubles);
+        if (typeof data.hasExtraTurn === "boolean") setHasExtraTurn(data.hasExtraTurn);
+      }
 
       if (data.speeding) {
         const pId = data.playerId;
@@ -1659,13 +1683,20 @@ export default function GameBoard() {
     // and adopt the server's turn deadline for the countdown. This is the SAME
     // event whether the turn ended normally or the server forced it on a timeout,
     // so there's nothing to special-case here.
-    newSocket.on("turn:changed", (data: { currentTurnPlayerId: number | null; turnDeadline?: number | null; consecutiveDoubles?: number; hasExtraTurn?: boolean }) => {
+    newSocket.on("turn:changed", (data: { currentTurnPlayerId: number | null; turnDeadline?: number | null; consecutiveDoubles?: number; hasExtraTurn?: boolean; hasRolledThisTurn?: boolean }) => {
       if (typeof data?.turnDeadline === "number") setTurnDeadline(data.turnDeadline);
       if (typeof data?.consecutiveDoubles === "number") setConsecutiveDoubles(data.consecutiveDoubles);
       else setConsecutiveDoubles(0);
       if (typeof data?.hasExtraTurn === "boolean") setHasExtraTurn(data.hasExtraTurn);
       else setHasExtraTurn(false);
       if (typeof data?.currentTurnPlayerId !== "number") return;
+
+      // Always cancel any in-flight remote peer movement animation so a peer's
+      // stale walk timer can NEVER bleed into the next player's turn.
+      if (remoteMoveTimeoutRef.current !== null) {
+        window.clearTimeout(remoteMoveTimeoutRef.current);
+        remoteMoveTimeoutRef.current = null;
+      }
 
       const prevTurnPlayerId = playersRef.current.find((p) => p.isCurrentPlayer)?.id ?? null;
       const isSameActivePlayerMidRoll =
@@ -1674,6 +1705,13 @@ export default function GameBoard() {
         (isRollingRef.current || isMovingRef.current);
 
       if (!isSameActivePlayerMidRoll) {
+        if (moveTimeoutRef.current !== null) {
+          window.clearTimeout(moveTimeoutRef.current);
+          moveTimeoutRef.current = null;
+        }
+        pendingRollPlayerIdRef.current = null;
+        pendingRollRemoteRef.current = false;
+        setHasRolledThisTurn(Boolean(data?.hasRolledThisTurn));
         setGamePhase("YOUR TURN");
         isRollingRef.current = false;
         setIsRolling(false);
@@ -2590,14 +2628,23 @@ export default function GameBoard() {
       : playersRef.current.find((p) => p.isCurrentPlayer);
     if (!player) return;
 
-    if (moveTimeoutRef.current !== null) {
-      window.clearTimeout(moveTimeoutRef.current);
-      moveTimeoutRef.current = null;
+    // Only the local active player's movement owns local turn controls
+    // (`isMoving`, `gamePhase`, `moveTimeoutRef`). Replaying a remote peer's
+    // walk MUST NEVER overwrite local `gamePhase` (which previously turned the
+    // next player's fresh turn into END TURN only with no Roll button).
+    const isLocalActor = broadcast && (!socketRoomRef.current || player.id === myPlayerIdRef.current);
+    const activeTimerRef = isLocalActor ? moveTimeoutRef : remoteMoveTimeoutRef;
+
+    if (activeTimerRef.current !== null) {
+      window.clearTimeout(activeTimerRef.current);
+      activeTimerRef.current = null;
     }
 
-    isMovingRef.current = true;
-    setIsMoving(true);
-    setGamePhase("MOVING...");
+    if (isLocalActor) {
+      isMovingRef.current = true;
+      setIsMoving(true);
+      setGamePhase("MOVING...");
+    }
     setPlayers((prev) => prev.map((p) => (p.id === player.id ? { ...p, mood: "flat" } : p)));
 
     let remaining = steps;
@@ -2605,9 +2652,12 @@ export default function GameBoard() {
 
     const step = () => {
       if (remaining <= 0) {
-        isMovingRef.current = false;
-        setIsMoving(false);
-        setGamePhase("ACTION");
+        activeTimerRef.current = null;
+        if (isLocalActor) {
+          isMovingRef.current = false;
+          setIsMoving(false);
+          setGamePhase("ACTION");
+        }
         // Movement is complete: ASK the server to apply it. No position is sent
         // — the server derives the destination from the roll it issued. Mirrors
         // player:rolled's broadcast flag: false when replaying a remote player's
@@ -2689,14 +2739,14 @@ export default function GameBoard() {
       const landsOnStart = currentPos === 0 && remaining <= 0;
 
       if (currentPos === 0) {
-        setHasSkillCard(true);
+        if (isLocalActor) setHasSkillCard(true);
         addLog(`${player.name} ${landsOnStart ? "landed on" : "passed"} START`);
       }
 
       setPlayers((prev) =>
         prev.map((p) => (p.id === player.id ? { ...p, position: currentPos } : p))
       );
-      moveTimeoutRef.current = window.setTimeout(step, fastMode ? 130 : 260);
+      activeTimerRef.current = window.setTimeout(step, fastMode ? 130 : 260);
     };
 
     step();
@@ -3335,7 +3385,8 @@ export default function GameBoard() {
   const rollDice = () => {
     if (!isMyTurn || isRolling || isRollingRef.current || isMoving || winner) return;
     if (activeModal || (showPrivateCardPopup && privateCardModal) || pendingCardDraw || pendingMoveAck || activeAuction) return;
-    if (gamePhase !== "YOUR TURN" && !(gamePhase === "ACTION" && hasExtraTurn)) return;
+    if (roomId && hasRolledThisTurn && !hasExtraTurn) return;
+    if (!roomId && gamePhase !== "YOUR TURN" && !(gamePhase === "ACTION" && hasExtraTurn)) return;
     if (currentPlayer?.isResting && restHouseMode === "rest") {
       addLog(`${currentPlayer.name} is resting and cannot play this turn.`);
       return;
@@ -3392,6 +3443,7 @@ export default function GameBoard() {
           if (res?.code === "NO_EXTRA_ROLL") {
             // Player already rolled and moved this turn with no extra roll:
             // show END TURN immediately rather than trapping on Roll.
+            setHasRolledThisTurn(true);
             setHasExtraTurn(false);
             setGamePhase("END TURN");
             return;
@@ -3400,6 +3452,7 @@ export default function GameBoard() {
           if (res?.code === "ROLL_ALREADY_PENDING") {
             // Recover from a previously unconsumed server roll by applying player:moved
             // so the player lands cleanly and reaches END TURN (or extra roll on doubles).
+            setHasRolledThisTurn(true);
             setPendingMoveAck(true);
             socketRef.current?.emit(
               "player:moved",
@@ -3449,6 +3502,7 @@ export default function GameBoard() {
           addLog(`⚠️ Roll refused: ${res?.error || res?.code || "no response"}`);
           return;
         }
+        setHasRolledThisTurn(true);
         if (typeof res.consecutiveDoubles === "number") setConsecutiveDoubles(res.consecutiveDoubles);
         if (typeof res.hasExtraTurn === "boolean") setHasExtraTurn(res.hasExtraTurn);
 
@@ -3515,7 +3569,9 @@ export default function GameBoard() {
           addLog(`Rolled ${total} (${first} + ${second}) — no doubles. ${player.name} stays in JAIL (${nextJailTurns}/3).`);
           setPlayers((prev) => prev.map((p) => (p.id === player.id ? { ...p, jailTurns: nextJailTurns } : p)));
         }
-        setGamePhase("ACTION");
+        if (broadcast) {
+          setGamePhase("END TURN");
+        }
       }
       return;
     }
@@ -3655,6 +3711,15 @@ export default function GameBoard() {
     setShowCardSelector(false);
     setConsecutiveDoubles(0);
     setHasExtraTurn(false);
+    setHasRolledThisTurn(false);
+    if (moveTimeoutRef.current !== null) {
+      window.clearTimeout(moveTimeoutRef.current);
+      moveTimeoutRef.current = null;
+    }
+    if (remoteMoveTimeoutRef.current !== null) {
+      window.clearTimeout(remoteMoveTimeoutRef.current);
+      remoteMoveTimeoutRef.current = null;
+    }
     addLog(`Used Movement Card → ${selectedCardValue} spaces`);
     // The server records the card as the authoritative roll for this player; the
     // move itself is then derived server-side by player:moved (see
@@ -3673,6 +3738,15 @@ export default function GameBoard() {
 
     setConsecutiveDoubles(0);
     setHasExtraTurn(false);
+    setHasRolledThisTurn(false);
+    if (moveTimeoutRef.current !== null) {
+      window.clearTimeout(moveTimeoutRef.current);
+      moveTimeoutRef.current = null;
+    }
+    if (remoteMoveTimeoutRef.current !== null) {
+      window.clearTimeout(remoteMoveTimeoutRef.current);
+      remoteMoveTimeoutRef.current = null;
+    }
 
     // Tell the server our turn is over. The SERVER decides whether that's legal
     // (only the player on turn may end it) and advances the authoritative turn
@@ -5248,6 +5322,7 @@ export default function GameBoard() {
                 hasWinner: Boolean(winner),
                 hasExtraTurn,
                 consecutiveDoubles,
+                hasRolledThisTurn: roomId ? hasRolledThisTurn : undefined,
                 hasPendingDecision: Boolean(activeModal || (showPrivateCardPopup && privateCardModal) || pendingCardDraw || pendingMoveAck || activeAuction),
               });
               return (

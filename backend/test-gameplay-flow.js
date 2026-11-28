@@ -320,6 +320,44 @@ async function createStartedRoom(playerCount, startPayload = {}) {
     const p3Roll = await emitAck(s3, 'player:rolled', { playerId: 3, _testForcedDice: [2, 3] });
     check('P3 is immediately active and rolls cleanly after P2 card jail', p3Roll?.ok === true && p3Roll?.playerId === 3);
 
+    // Verify server-authoritative hasRolledThisTurn across roll -> move -> endTurn -> next turn
+    const syncAfterP3Roll = await syncState(s3);
+    check('server sync reports hasRolledThisTurn=true and hasExtraTurn=false after P3 non-doubles roll',
+      syncAfterP3Roll?.currentTurnPlayerId === 3 &&
+      syncAfterP3Roll?.hasRolledThisTurn === true &&
+      syncAfterP3Roll?.hasExtraTurn === false);
+
+    await emitAck(s3, 'player:moved', { playerId: 3, actionId: newActionId() });
+    // P3 cannot roll again on non-doubles (no repeated roll)
+    const p3SecondRoll = await emitAck(s3, 'player:rolled', { playerId: 3, _testForcedDice: [1, 3] });
+    check('P3 cannot get repeated roll after non-doubles (NO_EXTRA_ROLL)',
+      p3SecondRoll?.ok === false && p3SecondRoll?.code === 'NO_EXTRA_ROLL');
+
+    // P3 ends turn -> P1 starts fresh turn with hasRolledThisTurn=false & hasExtraTurn=false
+    const p1TurnPromise = waitFor(s1, 'turn:changed');
+    await emitAck(s3, 'turn:ended', { playerId: 3 });
+    const p1TurnEvt = await p1TurnPromise;
+    check('turn:changed to P1 resets hasRolledThisTurn=false and hasExtraTurn=false',
+      p1TurnEvt?.currentTurnPlayerId === 1 &&
+      p1TurnEvt?.hasRolledThisTurn === false &&
+      p1TurnEvt?.hasExtraTurn === false);
+
+    const syncP1Fresh = await syncState(s1);
+    check('P1 fresh turn sync confirms hasRolledThisTurn=false (Roll eligible, not stuck on End Turn)',
+      syncP1Fresh?.currentTurnPlayerId === 1 &&
+      syncP1Fresh?.hasRolledThisTurn === false &&
+      syncP1Fresh?.hasExtraTurn === false);
+
+    // Reconnect mid-turn AFTER P1 rolls non-doubles preserves hasRolledThisTurn=true
+    await emitAck(s1, 'player:rolled', { playerId: 1, _testForcedDice: [1, 3] });
+    await emitAck(s1, 'player:moved', { playerId: 1, actionId: newActionId() });
+    const s1Rejoin = track(await connect());
+    const rejoinP1 = await emitAck(s1Rejoin, 'player:rejoin', { roomId: g.roomId, token: g.tokens[0] });
+    check('reconnect after non-doubles roll preserves hasRolledThisTurn=true and hasExtraTurn=false',
+      rejoinP1?.ok === true &&
+      rejoinP1?.playerState?.hasRolledThisTurn === true &&
+      rejoinP1?.playerState?.hasExtraTurn === false);
+
     await cleanupSockets(g.clientSockets);
   }
 

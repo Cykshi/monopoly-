@@ -257,6 +257,63 @@ check('doubles AFTER card resolves: Roll Again button appears and is enabled',
   resolvedCardWithDoubles.canRoll === true &&
   resolvedCardWithDoubles.badgeText === 'DOUBLES x1! ROLL AGAIN');
 
+// REGRESSION: Reproduces the exact reported unfair-turn bug:
+// Player B's turn starts (hasRolledThisTurn === false), but stale local gamePhase
+// was overwritten to "ACTION" or "END TURN" by a peer's animation.
+// Server-authoritative hasRolledThisTurn === false MUST guarantee Roll button (NEVER End Turn only!).
+const staleActionFreshTurn = computeTurnControls({
+  isMyTurn: true,
+  gamePhase: 'ACTION',
+  isRolling: false,
+  isMoving: false,
+  hasExtraTurn: false,
+  consecutiveDoubles: 0,
+  hasPendingDecision: false,
+  hasRolledThisTurn: false,
+});
+
+check('REGRESSION: fresh turn (hasRolledThisTurn=false) with stale gamePhase="ACTION" MUST show ROLL (never END TURN only)',
+  staleActionFreshTurn.showRollButton === true &&
+  staleActionFreshTurn.canRoll === true &&
+  staleActionFreshTurn.showEndTurnButton === false);
+
+// REGRESSION: Reproduces repeated-roll bug:
+// Player A already rolled non-doubles (hasRolledThisTurn=true, hasExtraTurn=false),
+// even if local gamePhase was reset to "YOUR TURN", MUST show END TURN (never Roll again!).
+const staleYourTurnAfterNonDoubles = computeTurnControls({
+  isMyTurn: true,
+  gamePhase: 'YOUR TURN',
+  isRolling: false,
+  isMoving: false,
+  hasExtraTurn: false,
+  consecutiveDoubles: 0,
+  hasPendingDecision: false,
+  hasRolledThisTurn: true,
+});
+
+check('REGRESSION: post non-doubles roll (hasRolledThisTurn=true, hasExtraTurn=false) MUST show END TURN (never repeated Roll)',
+  staleYourTurnAfterNonDoubles.showRollButton === false &&
+  staleYourTurnAfterNonDoubles.canRoll === false &&
+  staleYourTurnAfterNonDoubles.showEndTurnButton === true &&
+  staleYourTurnAfterNonDoubles.canEndTurn === true);
+
+// REGRESSION: Doubles extra roll only when server confirms hasRolledThisTurn=true && hasExtraTurn=true
+const serverConfirmedDoubles = computeTurnControls({
+  isMyTurn: true,
+  gamePhase: 'ACTION',
+  isRolling: false,
+  isMoving: false,
+  hasExtraTurn: true,
+  consecutiveDoubles: 1,
+  hasPendingDecision: false,
+  hasRolledThisTurn: true,
+});
+
+check('REGRESSION: server-confirmed doubles (hasRolledThisTurn=true, hasExtraTurn=true) shows Roll Again',
+  serverConfirmedDoubles.showRollButton === true &&
+  serverConfirmedDoubles.canRoll === true &&
+  serverConfirmedDoubles.showEndTurnButton === false);
+
 
 // ================= 4. MULTIPLAYER TWO-CLIENT LIFECYCLE SIMULATION =================
 console.log('\n--- 4. TWO-CLIENT LIFECYCLE: HYDRATION -> TURN CHANGE -> RECONNECT ---');
