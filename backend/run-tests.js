@@ -92,6 +92,7 @@ const ONLINE_SUITES = [
   'test-building-authority.js',
   'test-mortgage-authority.js',
   'test-browser-refresh-mutation.js',
+  'test-turn-fairness.js',
 ];
 
 const onlyOffline = process.argv.includes('--offline');

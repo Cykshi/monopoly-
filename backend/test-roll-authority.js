@@ -314,6 +314,8 @@ async function setupRoom() {
     `position=${await posOf(R.A, 1)} expected=${posAfterMv1}`);
 
   // The existing transport-level replay guard must still apply.
+  await emitAck(R.A, 'turn:ended', { playerId: 1 });
+  await emitAck(R.B, 'turn:ended', { playerId: 2 });
   const sameId = newActionId();
   await emitAck(R.A, 'player:rolled', { playerId: 1 });
   const rep1 = await emitAck(R.A, 'player:moved', { playerId: 1, actionId: sameId });

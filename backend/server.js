@@ -324,7 +324,10 @@ class GameRoom {
   // moment the first player joins. After this the turn is advanced ONLY through
   // advanceTurn(), never by re-reading a client-supplied flag.
   seedTurn() {
-    if (this.turnSeeded) return;
+    if (this.turnSeeded && this.currentTurnPlayerId !== null) {
+      const cur = this.players.find(p => p.id === this.currentTurnPlayerId && !p.isBankrupt);
+      if (cur) return;
+    }
     const first = this.players.find(p => !p.isBankrupt);
     if (!first) return;
     this.currentTurnPlayerId = first.id;
@@ -443,10 +446,18 @@ class GameRoom {
       return null;
     }
     const currentIdx = this.players.findIndex(p => p.id === this.currentTurnPlayerId);
-    const start = currentIdx === -1 ? 0 : currentIdx;
+    const start = currentIdx === -1 ? (this.players.length - 1) : currentIdx;
+    const isRestHouseSkip = Boolean(this.settings && this.settings.restHouseMode === 'rest');
+
     for (let i = 1; i <= this.players.length; i++) {
       const cand = this.players[(start + i) % this.players.length];
       if (cand && !cand.isBankrupt) {
+        if (cand.isResting && isRestHouseSkip) {
+          cand.isResting = false;
+          console.log(`🏨 Room ${this.roomId}: Player ${cand.id} rested and skipped this turn`);
+          continue;
+        }
+        cand.isResting = false;
         this.currentTurnPlayerId = cand.id;
         this.syncTurnFlags();
         this.consecutiveDoubles = 0;
@@ -470,6 +481,24 @@ class GameRoom {
         return cand.id;
       }
     }
+
+    // Fallback if all non-bankrupt players were resting (their isResting was cleared above):
+    for (let i = 1; i <= this.players.length; i++) {
+      const cand = this.players[(start + i) % this.players.length];
+      if (cand && !cand.isBankrupt) {
+        cand.isResting = false;
+        this.currentTurnPlayerId = cand.id;
+        this.syncTurnFlags();
+        this.consecutiveDoubles = 0;
+        this.hasExtraTurn = false;
+        this.pendingAction = null;
+        this.settledCardLanding = null;
+        this.clearRoll();
+        this.clearTurnTimer();
+        return cand.id;
+      }
+    }
+
     // Everyone left is bankrupt — leave the turn where it is.
     this.syncTurnFlags();
     return this.currentTurnPlayerId;
@@ -2278,11 +2307,11 @@ io.on('connection', (socket) => {
     if (roll.playerId !== player.id) {
       return reject(ack, 'NOT_YOUR_ROLL', `The pending roll belongs to player ${roll.playerId}, not ${player.id}.`);
     }
-    if (roll.consumed === true) {
-      return reject(ack, 'ROLL_ALREADY_USED', 'That roll has already been used to move.');
-    }
     if (roll.authorizedMove === false) {
       return reject(ack, 'IN_JAIL', 'Movement is not authorized on a failed jail roll.');
+    }
+    if (roll.consumed === true) {
+      return reject(ack, 'ROLL_ALREADY_USED', 'That roll has already been used to move.');
     }
     if (!Number.isInteger(roll.total) || roll.total <= 0) {
       return reject(ack, 'BAD_ROLL', 'The pending roll has no usable distance.');
@@ -3239,11 +3268,17 @@ io.on('connection', (socket) => {
     const gateError = turnGate(room, ack, data && data.playerId);
     if (gateError) return gateError;
 
+    // Mandatory property decision under auction rule must resolve before ending turn
+    if (room.pendingAction && room.pendingAction.type === 'buy_property' && room.pendingAction.playerId === room.currentTurnPlayerId && room.settings && room.settings.enableAuction) {
+      return reject(ack, 'DECISION_PENDING', 'You must choose to buy the property or send it to auction.');
+    }
+
     // Ending turn resets consecutive doubles and cancels extra rolls
     room.consecutiveDoubles = 0;
     room.hasExtraTurn = false;
     room.pendingAction = null;
     room.settledCardLanding = null;
+    room.clearRoll();
 
     // Advance through the shared turn path: this cancels the outgoing turn
     // clock, advances the turn, re-arms the clock for the new player, and
@@ -3752,6 +3787,8 @@ io.on('connection', (socket) => {
     // Clear any unspent roll so the freed player is not blocked by ROLL_ALREADY_PENDING
     // from a failed jail roll when they take their next turn/action.
     room.clearRoll();
+    room.consecutiveDoubles = 0;
+    room.hasExtraTurn = false;
 
     persistRoom(room);
 

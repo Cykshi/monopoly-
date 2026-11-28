@@ -1667,21 +1667,17 @@ export default function GameBoard() {
       if (typeof data?.hasExtraTurn === "boolean") setHasExtraTurn(data.hasExtraTurn);
       else setHasExtraTurn(false);
       if (typeof data?.currentTurnPlayerId !== "number") return;
+
+      setGamePhase("YOUR TURN");
+      setIsRolling(false);
+      setIsMoving(false);
+      setPrivateCardModal(null);
+      setShowPrivateCardPopup(false);
+      if (data.currentTurnPlayerId !== myPlayerIdRef.current) {
+        setActiveModal(null);
+      }
+
       setPlayers((prev) => {
-        const prevTurnId = prev.find((p) => p.isCurrentPlayer)?.id;
-        const turnChanged = prevTurnId !== data.currentTurnPlayerId;
-        if (turnChanged) {
-          setGamePhase("YOUR TURN");
-          setIsRolling(false);
-          setIsMoving(false);
-          setConsecutiveDoubles(0);
-          setHasExtraTurn(false);
-          setPrivateCardModal(null);
-          setShowPrivateCardPopup(false);
-          if (data.currentTurnPlayerId !== myPlayerIdRef.current) {
-            setActiveModal(null);
-          }
-        }
         return prev.map((p) => ({ ...p, isCurrentPlayer: p.id === data.currentTurnPlayerId }));
       });
     });
@@ -3303,7 +3299,7 @@ export default function GameBoard() {
     if (!isMyTurn || isRolling || isMoving || winner) return;
     if (activeModal || privateCardModal || activeAuction) return;
     if (gamePhase !== "YOUR TURN" && !(gamePhase === "ACTION" && hasExtraTurn)) return;
-    if (currentPlayer?.isResting) {
+    if (currentPlayer?.isResting && restHouseMode === "rest") {
       addLog(`${currentPlayer.name} is resting and cannot play this turn.`);
       return;
     }
@@ -3585,30 +3581,33 @@ export default function GameBoard() {
     // NOT trust our local flag to decide who plays next.
     socketRef.current?.emit("turn:ended", { playerId: myPlayer?.id ?? currentPlayer?.id });
 
-    setPlayers((prev) => {
-      const currentIdx = prev.findIndex((p) => p.isCurrentPlayer);
-      let nextIdx = currentIdx;
-      let updated = prev;
+    if (!roomId) {
+      setPlayers((prev) => {
+        const currentIdx = prev.findIndex((p) => p.isCurrentPlayer);
+        let nextIdx = currentIdx;
+        let updated = prev;
 
-      for (let i = 0; i < updated.length; i++) {
-        nextIdx = (nextIdx + 1) % updated.length;
-        if (updated[nextIdx].isBankrupt) continue;
+        for (let i = 0; i < updated.length; i++) {
+          nextIdx = (nextIdx + 1) % updated.length;
+          if (updated[nextIdx].isBankrupt) continue;
 
-        if (updated[nextIdx].isResting) {
-          updated = updated.map((p) =>
-            p.id === updated[nextIdx].id ? { ...p, isResting: false } : p
-          );
-          addLog(`${updated[nextIdx].name} rested and skipped this turn.`);
-          continue;
+          if (updated[nextIdx].isResting) {
+            updated = updated.map((p) =>
+              p.id === updated[nextIdx].id ? { ...p, isResting: false } : p
+            );
+            addLog(`${updated[nextIdx].name} rested and skipped this turn.`);
+            continue;
+          }
+
+          return updated.map((p, idx) => ({ ...p, isCurrentPlayer: idx === nextIdx }));
         }
 
         return updated.map((p, idx) => ({ ...p, isCurrentPlayer: idx === nextIdx }));
-      }
-
-      return updated.map((p, idx) => ({ ...p, isCurrentPlayer: idx === nextIdx }));
-    });
-
-    setGamePhase("YOUR TURN");
+      });
+      setGamePhase("YOUR TURN");
+    } else {
+      setGamePhase("END TURN");
+    }
     addLog("Turn ended.");
     // Leave the clock to the server: it will broadcast the next turnDeadline on
     // turn:changed. Resetting to a local 120s here would briefly show a number
