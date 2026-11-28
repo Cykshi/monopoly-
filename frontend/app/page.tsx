@@ -1342,11 +1342,28 @@ export default function GameBoard() {
     setPropertyHouses({});
     setPropertyMortgaged({});
     setActiveAuction(null);
+    setTrades([]);
+    setChatMessages([]);
+    setKickVotes({});
+    setRestHousePot(0);
+    setTurnDeadline(null);
+    setActionLog([]);
+    setShowBankruptModal(false);
+    setBankruptCandidateId(null);
+    setSpecialModal(null);
+    setShowCardSelector(false);
+    setSelectedCardValue(null);
+    setPendingMoveAck(false);
+    setPendingCardDraw(false);
+    setLobbyError(null);
+    setLobbyBusy(false);
     setWinner(null);
     isGameStartedRef.current = false;
     setIsStartingGame(false);
     setIsGameStarted(false);
     setServerGameStarted(false);
+    isRollingRef.current = false;
+    isMovingRef.current = false;
     setIsRolling(false);
     setIsMoving(false);
     setGamePhase("YOUR TURN");
@@ -2493,10 +2510,11 @@ export default function GameBoard() {
   };
 
   const handleLeaveRoom = () => {
+    const activeRoom = roomId || socketRoomRef.current || getStoredLastRoom();
     socketRef.current?.emit("room:leave");
     // Leaving on purpose forfeits the session — drop the stored token so a
     // later visit to the same code starts fresh instead of auto-rejoining.
-    if (roomId) clearSessionToken(roomId);
+    if (activeRoom) clearSessionToken(activeRoom);
     try {
       window.localStorage.removeItem(LAST_ROOM_KEY);
     } catch {
@@ -2505,9 +2523,18 @@ export default function GameBoard() {
     // Full wipe, not a partial one: leaving ends this session, so the next room
     // must not inherit our old players/colour/game flags.
     resetToFreshSession();
+    const savedName = getStoredPlayerName().slice(0, PLAYER_NAME_MAX);
+    if (savedName) setEntryName(savedName);
     updateBrowserUrlWithRoom(null);
     setInviteCode(null);
-    setConnectionLabel("Connected • Choose a room");
+    setConnectionLabel(isConnectedRef.current ? "Connected • Choose a room" : "Offline");
+  };
+
+  // Triggered by the "New Game" button on the Game Over overlay.
+  // Closes the finished game cleanly for this player (host or guest), wipes
+  // room/session/game state, and returns to the initial Create Room page.
+  const handleNewGame = () => {
+    handleLeaveRoom();
   };
 
   const collectToRestHouse = (amount: number) => {
@@ -5837,7 +5864,8 @@ export default function GameBoard() {
                 </p>
                 <p className="mb-4 md:mb-[2vmin] text-xs md:text-[1.2vmin] text-gray-400">Every other player has gone bankrupt.</p>
                 <button
-                  onClick={() => window.location.reload()}
+                  type="button"
+                  onClick={handleNewGame}
                   className="w-full flex items-center justify-center min-h-[44px] rounded-xl md:rounded-[1vmin] bg-gradient-to-r from-indigo-600 to-purple-600 py-3 px-4 md:py-[1.4vmin] text-sm md:text-[1.3vmin] font-black uppercase text-white hover:scale-[1.02] active:scale-95 cursor-pointer"
                 >
                   New Game

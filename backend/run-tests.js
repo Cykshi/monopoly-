@@ -94,6 +94,7 @@ const ONLINE_SUITES = [
   'test-browser-refresh-mutation.js',
   'test-turn-fairness.js',
   'test-gameplay-flow.js',
+  'test-new-game-flow.js',
 ];
 
 const onlyOffline = process.argv.includes('--offline');

@@ -1562,6 +1562,13 @@ io.on('connection', (socket) => {
       return;
     }
 
+    if (room.isGameOver) {
+      const err = { ok: false, code: 'GAME_OVER', error: `Room ${requested} has already ended. Create or join a new room.` };
+      socket.emit('room:error', err);
+      if (typeof ack === 'function') ack(err);
+      return;
+    }
+
     // Already in this room (e.g. a reconnect): just re-sync, don't double-add.
     // NOTE: the `leaveRoom` that used to sit here is gone — see the ONE ROOM PER
     // SOCKET guard at the top of this handler.
@@ -1629,6 +1636,22 @@ io.on('connection', (socket) => {
     }
 
     const { room, player } = resolved;
+    if (room.isGameOver) {
+      // A finished game must never be restored on refresh/reconnect.
+      // Drop this player's stale session token so they return cleanly to the Create Room page.
+      sessions.delete(token);
+      room.tokens.delete(token);
+      socketToken.delete(socket.id);
+      if (room.sockets.size === 0 && room.tokens.size === 0) {
+        teardownRoom(room);
+      } else {
+        persistRoom(room);
+      }
+      const err = { ok: false, error: 'This game has already ended — create or join a new room.', reason: 'game-over' };
+      console.log(`🏁 Rejoin rejected for finished room ${room.roomId} (token ${String(token).slice(0, 8)}…)`);
+      if (typeof ack === 'function') ack(err);
+      return;
+    }
     bindSocketToToken(room, token, player.id);
     // A successful rejoin cancels any pending empty-room teardown. Done AFTER
     // binding (not before) so the socket is counted when we re-check emptiness.
