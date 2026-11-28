@@ -100,6 +100,11 @@ async function cleanup() {
   // 2. Refresh/reconnect on finished game MUST NOT restore finished game
   // -------------------------------------------------------------------------
   console.log('\n--- 2. Refresh/reconnect on finished game rejected ---');
+  const existsWhileOver = await fetch(`${URL}/api/room/${oldRoomId}/exists`).then((r) => r.json());
+  check('/api/room/:id/exists treats finished room as non-joinable (exists: false, isGameOver: true)',
+    existsWhileOver?.exists === false && existsWhileOver?.isGameOver === true,
+    JSON.stringify(existsWhileOver));
+
   const intruder = track(await connect());
   const joinFinished = await emitAck(intruder, 'room:join', { roomId: oldRoomId, name: 'LateJoiner' });
   check('cannot join an already-finished room (GAME_OVER)',
@@ -115,21 +120,24 @@ async function cleanup() {
     JSON.stringify(guestRejoinFinished));
 
   // -------------------------------------------------------------------------
-  // 3. Host clicks New Game (room:leave) -> creates brand new room
+  // 3. Host clicks New Game (room:leave) while Guest still in room -> token invalidated immediately
   // -------------------------------------------------------------------------
-  console.log('\n--- 3. Host clicks New Game -> creates fresh room ---');
+  console.log('\n--- 3. Host clicks New Game -> session dropped immediately & creates fresh room ---');
   const hostLeftP = waitFor(host, 'room:left');
-  host.emit('room:leave');
+  const hostLeaveAck = await emitAck(host, 'room:leave', {});
   const hostLeft = await hostLeftP;
-  check('host left finished room cleanly (room:left)', hostLeft?.roomId === oldRoomId);
+  check('host left finished room cleanly (room:left + ack)',
+    hostLeft?.roomId === oldRoomId && hostLeaveAck?.ok === true);
 
-  // Host attempting to rejoin old room after New Game is rejected
+  // Host attempting to rejoin old room IMMEDIATELY (while guest is still in room)
+  // must fail with `no-session` because explicit leave dropped the token.
   const hostRejoinOld = await emitAck(track(await connect()), 'player:rejoin', {
     roomId: oldRoomId,
     token: oldHostToken,
   });
-  check('host cannot rejoin old finished room after New Game',
-    hostRejoinOld?.ok === false, JSON.stringify(hostRejoinOld));
+  check('host session token is invalidated immediately on New Game (no-session)',
+    hostRejoinOld?.ok === false && hostRejoinOld?.reason === 'no-session',
+    JSON.stringify(hostRejoinOld));
 
   // Host creates a brand new room
   const freshRoom = await emitAck(host, 'room:create', { name: 'HostAlice' });
@@ -138,12 +146,16 @@ async function cleanup() {
     `old=${oldRoomId} new=${freshRoom?.roomId}`);
 
   // -------------------------------------------------------------------------
-  // 4. Guest clicks New Game (room:leave) -> joins Host's fresh room
+  // 4. Guest clicks New Game (room:leave) -> old room torn down -> joins Host's fresh room
   // -------------------------------------------------------------------------
-  console.log('\n--- 4. Guest clicks New Game -> joins Host fresh room ---');
+  console.log('\n--- 4. Guest clicks New Game -> old room torn down & joins Host fresh room ---');
   const guestLeftP = waitFor(guest, 'room:left');
   guest.emit('room:leave');
   await guestLeftP;
+
+  const oldRoomStatus = await fetch(`${URL}/api/room/${oldRoomId}`).then((r) => r.status);
+  check('finished room is completely torn down once all players click New Game (404)',
+    oldRoomStatus === 404, `status=${oldRoomStatus}`);
 
   const guestJoinFresh = await emitAck(guest, 'room:join', {
     roomId: freshRoom.roomId,
@@ -153,13 +165,34 @@ async function cleanup() {
     !!(guestJoinFresh && guestJoinFresh.ok && guestJoinFresh.roomId === freshRoom.roomId),
     JSON.stringify(guestJoinFresh));
 
+  await emitAck(host, 'player:identify', { roomId: freshRoom.roomId, token: freshRoom.token, playerId: 1, name: 'HostAlice' });
+  await emitAck(guest, 'player:identify', { roomId: freshRoom.roomId, token: guestJoinFresh.token, playerId: 2, name: 'GuestBob' });
+  const freshStart = await emitAck(host, 'game:start', { _testStartingPlayerId: 1 });
+  check('fresh room starts a brand new game cleanly without inheriting old game state',
+    !!(freshStart && freshStart.ok && freshStart.state?.isGameStarted === true && freshStart.state?.isGameOver === false && freshStart.state?.winnerId === null),
+    JSON.stringify(freshStart));
+
+  // Guest can also leave and create their OWN fresh room independently
+  const guestOwnLeaveP = waitFor(guest, 'room:left');
+  guest.emit('room:leave');
+  await guestOwnLeaveP;
+  const guestFreshRoom = await emitAck(guest, 'room:create', { name: 'GuestBob' });
+  check('guest can also create their own brand new room cleanly',
+    !!(guestFreshRoom && guestFreshRoom.ok && guestFreshRoom.roomId && guestFreshRoom.roomId !== freshRoom.roomId),
+    JSON.stringify(guestFreshRoom));
+
   // -------------------------------------------------------------------------
   // 5. Frontend page.tsx wiring check
   // -------------------------------------------------------------------------
-  console.log('\n--- 5. Frontend New Game button wiring check ---');
+  console.log('\n--- 5. Frontend New Game button & cleanup wiring check ---');
   const pageSrc = fs.readFileSync(path.join(__dirname, '../frontend/app/page.tsx'), 'utf8');
   check('page.tsx New Game button calls handleNewGame (NOT window.location.reload)',
     pageSrc.includes('onClick={handleNewGame}') && !pageSrc.includes('onClick={() => window.location.reload()}'));
+  check('page.tsx game:over clears session token and URL room parameter',
+    pageSrc.includes('const finishedRoom = socketRoomRef.current;') &&
+    pageSrc.includes('clearSessionToken(finishedRoom);'));
+  check('page.tsx room:left guards against stale roomId clobbering a new room',
+    pageSrc.includes('socketRoomRef.current && data?.roomId && socketRoomRef.current !== data.roomId'));
 
   console.log(`\n${total - failed}/${total} checks passed\n`);
   await cleanup();

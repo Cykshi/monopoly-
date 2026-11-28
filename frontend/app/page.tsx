@@ -1382,8 +1382,12 @@ export default function GameBoard() {
     setServerGameStarted(false);
     isRollingRef.current = false;
     isMovingRef.current = false;
+    pendingRollPlayerIdRef.current = null;
+    pendingRollRemoteRef.current = false;
     setIsRolling(false);
     setIsMoving(false);
+    setUnreadChatCount(0);
+    setSelectedPlayerId(null);
     setGamePhase("YOUR TURN");
     updateBrowserUrlWithRoom(null);
     setInviteCode(null);
@@ -1684,6 +1688,7 @@ export default function GameBoard() {
     // event whether the turn ended normally or the server forced it on a timeout,
     // so there's nothing to special-case here.
     newSocket.on("turn:changed", (data: { currentTurnPlayerId: number | null; turnDeadline?: number | null; consecutiveDoubles?: number; hasExtraTurn?: boolean; hasRolledThisTurn?: boolean }) => {
+      if (!socketRoomRef.current) return;
       if (typeof data?.turnDeadline === "number") setTurnDeadline(data.turnDeadline);
       if (typeof data?.consecutiveDoubles === "number") setConsecutiveDoubles(data.consecutiveDoubles);
       else setConsecutiveDoubles(0);
@@ -1735,9 +1740,30 @@ export default function GameBoard() {
     // last-player-standing check still runs for instant feedback, and this
     // confirms/corrects it from the server's ruling.
     newSocket.on("game:over", (data: { winnerId?: number | null; winnerName?: string | null; reason?: string }) => {
-      if (!data) return;
-      // No winner: everyone else left the game. Just end it cleanly.
+      if (!data || !socketRoomRef.current) return;
+      // Clear persisted room/session immediately on game-over so refreshing the
+      // browser directly from the Game Over screen lands cleanly on Create Room
+      // instead of attempting to restore the finished game.
+      const finishedRoom = socketRoomRef.current;
+      clearSessionToken(finishedRoom);
+      try {
+        window.localStorage.removeItem(LAST_ROOM_KEY);
+      } catch {
+        // ignore
+      }
+      updateBrowserUrlWithRoom(null);
+
+      // No winner: everyone else left the game. Still open the Game Over overlay
+      // so the player has the New Game button to return to Create Room cleanly.
       if (data.winnerId === null || data.winnerId === undefined) {
+        setWinner({
+          id: 0,
+          name: "No one",
+          color: "#94a3b8",
+          money: 0,
+          position: 0,
+          isBankrupt: false,
+        } as Player);
         setGamePhase("END TURN");
         addLog("🏳️ Game over — no players left.");
         return;
@@ -2153,6 +2179,7 @@ export default function GameBoard() {
     // someone else claims it. It also carries isGameStarted, so the lock arrives
     // from the server rather than being inferred locally.
     newSocket.on("room:players", (data: { players?: Player[]; isGameStarted?: boolean; maxPlayers?: number; settings?: RestoredRoomSettings; isGameOver?: boolean; winnerId?: number | null; currentTurnPlayerId?: number | null; turnDeadline?: number | null }) => {
+      if (!socketRoomRef.current) return;
       if (typeof data?.maxPlayers === "number") setMaxPlayers(data.maxPlayers);
       if (data?.settings) {
         const s = data.settings;
@@ -2212,7 +2239,12 @@ export default function GameBoard() {
       }
     });
 
-    newSocket.on("room:left", () => {
+    newSocket.on("room:left", (data?: { roomId?: string | null }) => {
+      // Ignore a delayed room:left from a previous room if the player has already
+      // created or joined a fresh room immediately after clicking New Game.
+      if (socketRoomRef.current && data?.roomId && socketRoomRef.current !== data.roomId) {
+        return;
+      }
       setRoomId(null);
       setRoomRole(null);
       setPeerCount(1);
@@ -2548,11 +2580,13 @@ export default function GameBoard() {
   };
 
   const handleLeaveRoom = () => {
-    const activeRoom = roomId || socketRoomRef.current || getStoredLastRoom();
+    const activeRoom = roomId || socketRoomRef.current;
+    const storedLastRoom = getStoredLastRoom();
     socketRef.current?.emit("room:leave");
     // Leaving on purpose forfeits the session — drop the stored token so a
     // later visit to the same code starts fresh instead of auto-rejoining.
     if (activeRoom) clearSessionToken(activeRoom);
+    if (storedLastRoom && storedLastRoom !== activeRoom) clearSessionToken(storedLastRoom);
     try {
       window.localStorage.removeItem(LAST_ROOM_KEY);
     } catch {

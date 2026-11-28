@@ -1375,6 +1375,7 @@ function leaveRoom(socket, isExplicitLeave = false) {
   const roomId = socket.data.roomId;
   if (!roomId) return;
 
+  const token = socket.data.sessionToken || socketToken.get(socket.id) || null;
   const room = rooms.get(roomId);
   socket.leave(roomId);
   socket.data.roomId = null;
@@ -1390,9 +1391,18 @@ function leaveRoom(socket, isExplicitLeave = false) {
   if (!room) return;
 
   room.sockets.delete(socket.id);
-  // Drop the live socket→token route. The token itself stays valid so the
-  // player can be rebound to a NEW socket later via player:rejoin.
+  // Drop the live socket→token route. On an accidental disconnect, the token
+  // stays valid so the player can rebind via player:rejoin. On an EXPLICIT
+  // leave (e.g. clicking Leave Room or New Game), invalidate the session token
+  // immediately so refresh/reconnect can never restore the left/finished room.
   socketToken.delete(socket.id);
+  if (isExplicitLeave && token) {
+    sessions.delete(token);
+    room.tokens.delete(token);
+    if (room.hostToken === token) {
+      room.hostToken = null;
+    }
+  }
   socket.to(roomId).emit('room:peer-left', { socketId: socket.id, connectedCount: room.sockets.size });
 
   if (room.isEmpty()) {
@@ -1411,6 +1421,9 @@ function leaveRoom(socket, isExplicitLeave = false) {
       armEmptyRoomTimer(room, EMPTY_ROOM_TTL_MS);
       console.log(`⏳ Room ${roomId} emptied — ${EMPTY_ROOM_TTL_MS / 1000}s grace period before teardown`);
     }
+  } else if (isExplicitLeave && token) {
+    // Persist the removal of the departed player's token while others remain.
+    persistRoom(room);
   }
 }
 
@@ -1447,7 +1460,8 @@ app.get('/api/room/:roomId/exists', (req, res) => {
   const room = rooms.get(roomId);
   res.json({
     roomId,
-    exists: !!room,
+    exists: Boolean(room && !room.isGameOver),
+    isGameOver: Boolean(room && room.isGameOver),
     connectedCount: room ? room.sockets.size : 0
   });
 });
@@ -1499,7 +1513,7 @@ io.on('connection', (socket) => {
 
   // ---------- LOBBY: CREATE A ROOM ----------
   socket.on('room:create', (payload, ack) => {
-    if (socket.data.roomId) leaveRoom(socket);
+    if (socket.data.roomId) leaveRoom(socket, true);
 
     const roomId = generateRoomCode();
     const room = getOrCreateRoom(roomId, socket.id);
@@ -1682,7 +1696,8 @@ io.on('connection', (socket) => {
   });
 
   // ---------- LOBBY: LEAVE ----------
-  socket.on('room:leave', () => {
+  socket.on('room:leave', (payload, ack) => {
+    const cb = typeof payload === 'function' ? payload : ack;
     const roomId = socket.data.roomId;
     const room = roomId ? rooms.get(roomId) : null;
     const leaverId = actingPlayerId();
@@ -1691,6 +1706,7 @@ io.on('connection', (socket) => {
 
     leaveRoom(socket, true);
     socket.emit('room:left', { roomId });
+    if (typeof cb === 'function') cb({ ok: true, roomId });
 
     // A player leaving a LIVE game is an elimination: they're gone for good
     // (leaving drops their session token, so they cannot rejoin this seat).
