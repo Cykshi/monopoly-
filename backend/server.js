@@ -2875,6 +2875,8 @@ io.on('connection', (socket) => {
 
     const privateOutcome = {
       ...outcome,
+      consecutiveDoubles: room.consecutiveDoubles ?? 0,
+      hasExtraTurn: room.hasExtraTurn === true,
       actionId: data.actionId,
     };
 
@@ -2909,6 +2911,8 @@ io.on('connection', (socket) => {
       jailTurns: outcome.jailTurns,
       grantJailCard: outcome.grantJailCard,
       jailCards: outcome.jailCards,
+      consecutiveDoubles: room.consecutiveDoubles ?? 0,
+      hasExtraTurn: room.hasExtraTurn === true,
       landingEffect: publicLandingEffect,
       swap: outcome.swap,
       // Deliberately OMIT: card (title, description, etc.), roll, and private unowned_property prompts
@@ -2947,14 +2951,23 @@ io.on('connection', (socket) => {
       return reject(ack, 'PLAYER_OUT', 'You are out of the game.');
     }
 
-    // ===== ONE ROLL PER TURN =====
+    if (room.activeAuction) {
+      return reject(ack, 'AUCTION_IN_PROGRESS', 'An auction is currently in progress.');
+    }
+
+    // ===== ONE ROLL PER TURN (EXCEPT AUTHORIZED DOUBLES) =====
     // An unspent roll already belonging to this player means they are asking to
-    // roll again before using the first one — a reroll. Refused, so a player
-    // cannot fish for a better total. (A roll that has been spent is replaced
-    // freely, which is what lets the client ask for a fresh roll after moving.)
+    // roll again before using the first one — a reroll. Refused.
+    // If a roll was already consumed, a fresh roll is only authorized if doubles
+    // granted an extra roll.
     const pending = room.lastRoll;
-    if (pending && pending.playerId === rollerId && pending.consumed !== true) {
-      return reject(ack, 'ROLL_ALREADY_PENDING', 'You have already rolled — move before rolling again.');
+    if (pending && pending.playerId === rollerId) {
+      if (pending.consumed !== true) {
+        return reject(ack, 'ROLL_ALREADY_PENDING', 'You have already rolled — move before rolling again.');
+      }
+      if (!room.hasExtraTurn) {
+        return reject(ack, 'NO_EXTRA_ROLL', 'You do not have an extra roll this turn.');
+      }
     }
 
     const allowTestForced = process.env.ALLOW_TEST_FORCED_CARD === 'true' || process.env.NODE_ENV === 'test';
@@ -3010,6 +3023,7 @@ io.on('connection', (socket) => {
         const nextJailTurns = (Number.isInteger(actor.jailTurns) ? actor.jailTurns : 0) + 1;
         actor.jailTurns = nextJailTurns;
         roll.authorizedMove = false;
+        roll.consumed = true;
 
         if (nextJailTurns >= 3) {
           // Third failed attempt: apply existing $100 forced-bail rule

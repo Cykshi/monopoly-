@@ -450,6 +450,67 @@ const cleanup = async (roomId) => {
     check('timeout broadcast resets consecutiveDoubles=0 and hasExtraTurn=false',
       tcEvt && tcEvt.consecutiveDoubles === 0 && tcEvt.hasExtraTurn === false);
 
+    // ================= 13. NON-DOUBLES CANNOT ROLL AGAIN =================
+    console.log('\n--- 13. NON-DOUBLES CANNOT ROLL AGAIN ---');
+    const HostH = track(await connect());
+    const roomH = await emitAck(HostH, 'room:create', { name: 'HostH' });
+    const GuestH = track(await connect());
+    const hJoin = await emitAck(GuestH, 'room:join', { roomId: roomH.roomId, name: 'GuestH' });
+    await emitAck(HostH, 'player:identify', { roomId: roomH.roomId, token: roomH.token, playerId: 1 });
+    await emitAck(GuestH, 'player:identify', { roomId: roomH.roomId, token: hJoin.token, playerId: 2 });
+
+    // HostH rolls non-doubles [1, 2]
+    const rollNonD = await emitAck(HostH, 'player:rolled', { playerId: 1, _testForcedDice: [1, 2] });
+    check('roll [1, 2] is non-doubles', !!(rollNonD && rollNonD.ok && rollNonD.isDoubles === false));
+    await emitAction(HostH, 'player:moved', { playerId: 1 });
+
+    // HostH attempts second roll without doubles
+    const secondRollWithoutDoubles = await emitAck(HostH, 'player:rolled', { playerId: 1 });
+    check('second roll without doubles rejected with NO_EXTRA_ROLL',
+      !!(secondRollWithoutDoubles && secondRollWithoutDoubles.ok === false && secondRollWithoutDoubles.code === 'NO_EXTRA_ROLL'),
+      JSON.stringify(secondRollWithoutDoubles));
+
+    // ================= 14. SPEEDING CANNOT ROLL IN SAME TURN =================
+    console.log('\n--- 14. SPEEDING CANNOT ROLL AGAIN IN SAME TURN ---');
+    // Player 1 ends turn, Player 2 ends turn to get fresh turn for Player 1
+    await emitAck(HostH, 'turn:ended', { playerId: 1 });
+    await emitAck(GuestH, 'player:rolled', { playerId: 2, _testForcedDice: [1, 2] });
+    await emitAction(GuestH, 'player:moved', { playerId: 2 });
+    await emitAck(GuestH, 'turn:ended', { playerId: 2 });
+
+    // Player 1 rolls 3 doubles -> speeding
+    await emitAck(HostH, 'player:rolled', { playerId: 1, _testForcedDice: [1, 1] });
+    await emitAction(HostH, 'player:moved', { playerId: 1 });
+    await emitAck(HostH, 'player:rolled', { playerId: 1, _testForcedDice: [2, 2] });
+    await emitAction(HostH, 'player:moved', { playerId: 1 });
+    const speedingRoll = await emitAck(HostH, 'player:rolled', { playerId: 1, _testForcedDice: [3, 3] });
+    check('3rd double results in speeding', !!(speedingRoll && speedingRoll.speeding === true && speedingRoll.inJail === true));
+
+    // Player 1 attempts to roll again after speeding
+    const postSpeedingRoll = await emitAck(HostH, 'player:rolled', { playerId: 1 });
+    check('roll attempt immediately after speeding rejected with NO_EXTRA_ROLL',
+      !!(postSpeedingRoll && postSpeedingRoll.ok === false && postSpeedingRoll.code === 'NO_EXTRA_ROLL'),
+      JSON.stringify(postSpeedingRoll));
+
+    // ================= 15. CANNOT ROLL WHILE AUCTION IN PROGRESS =================
+    console.log('\n--- 15. CANNOT ROLL WHILE AUCTION IN PROGRESS ---');
+    // Start an auction for Player 1's current tile (or tile 1)
+    const auctionStart = await emitAction(HostH, 'auction:start', {
+      auction: {
+        tileId: 1,
+        startedBy: 1,
+        currentBid: 50,
+        highBidder: null,
+      }
+    });
+    check('auction starts successfully', !!(auctionStart && auctionStart.ok));
+
+    // Attempt roll during auction
+    const rollDuringAuction = await emitAck(HostH, 'player:rolled', { playerId: 1 });
+    check('roll during auction rejected with AUCTION_IN_PROGRESS',
+      !!(rollDuringAuction && rollDuringAuction.ok === false && rollDuringAuction.code === 'AUCTION_IN_PROGRESS'),
+      JSON.stringify(rollDuringAuction));
+
     stateG = await readState(G2);
     check('room state after timeout has consecutiveDoubles=0 and hasExtraTurn=false',
       stateG.consecutiveDoubles === 0 && stateG.hasExtraTurn === false);

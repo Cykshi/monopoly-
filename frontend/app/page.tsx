@@ -1633,8 +1633,9 @@ export default function GameBoard() {
         setIsMoving(false);
         setHasExtraTurn(false);
         setConsecutiveDoubles(0);
+        pendingRollPlayerIdRef.current = null;
         if (pId === myPlayerIdRef.current) {
-          setGamePhase("ACTION");
+          setGamePhase("END TURN");
         }
         return;
       }
@@ -2910,10 +2911,17 @@ export default function GameBoard() {
       setHasSkillCard(true);
     }
 
+    if (typeof data.consecutiveDoubles === "number") setConsecutiveDoubles(data.consecutiveDoubles);
+    if (typeof data.hasExtraTurn === "boolean") setHasExtraTurn(data.hasExtraTurn);
+
     setPlayers((prev) =>
       prev.map((p) => {
         if (p.id === data.playerId) {
           const isJail = typeof data.inJail === "boolean" ? data.inJail : data.card?.movementType === "jail";
+          if (isJail) {
+            setHasExtraTurn(false);
+            setConsecutiveDoubles(0);
+          }
           const jailTurns = typeof data.jailTurns === "number" ? data.jailTurns : 0;
           const jailCards = typeof data.jailCards === "number"
             ? data.jailCards
@@ -3292,7 +3300,9 @@ export default function GameBoard() {
   };
 
   const rollDice = () => {
-    if (!isMyTurn || isRolling || isMoving || gamePhase !== "YOUR TURN" || winner) return;
+    if (!isMyTurn || isRolling || isMoving || winner) return;
+    if (activeModal || privateCardModal || activeAuction) return;
+    if (gamePhase !== "YOUR TURN" && !(gamePhase === "ACTION" && hasExtraTurn)) return;
     if (currentPlayer?.isResting) {
       addLog(`${currentPlayer.name} is resting and cannot play this turn.`);
       return;
@@ -3548,6 +3558,8 @@ export default function GameBoard() {
     }
     setHasSkillCard(false);
     setShowCardSelector(false);
+    setConsecutiveDoubles(0);
+    setHasExtraTurn(false);
     addLog(`Used Movement Card → ${selectedCardValue} spaces`);
     // The server records the card as the authoritative roll for this player; the
     // move itself is then derived server-side by player:moved (see
@@ -3557,7 +3569,11 @@ export default function GameBoard() {
   };
 
   const endTurn = () => {
-    if (!isMyTurn || winner || activeAuction) return;
+    if (!isMyTurn || winner || activeAuction || activeModal || privateCardModal) return;
+    if (hasExtraTurn) {
+      addLog("⚠️ You rolled doubles! Take your extra roll before ending your turn.");
+      return;
+    }
     if (gamePhase !== "ACTION" && gamePhase !== "END TURN") return;
 
     setConsecutiveDoubles(0);
@@ -5105,6 +5121,7 @@ export default function GameBoard() {
                 hasWinner: Boolean(winner),
                 hasExtraTurn,
                 consecutiveDoubles,
+                hasPendingDecision: Boolean(activeModal || privateCardModal || activeAuction),
               });
               return (
                 <>

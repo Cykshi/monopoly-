@@ -324,6 +324,8 @@ async function setupRoom() {
 
   // ================= ANOTHER PLAYER'S ROLL =================
   console.log('\n=== A PLAYER CANNOT SPEND ANOTHER PLAYER\'S ROLL ===');
+  await emitAck(R.A, 'turn:ended', { playerId: 1 });
+  await emitAck(R.B, 'turn:ended', { playerId: 2 });
   const owned = await emitAck(R.A, 'player:rolled', { playerId: 1 });
   check('player 1 holds a pending roll', !!(owned && owned.ok), JSON.stringify(owned));
 

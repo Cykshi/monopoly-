@@ -38,6 +38,8 @@ export interface CardEventPayload {
   } | null;
   inJail?: boolean;
   jailTurns?: number;
+  consecutiveDoubles?: number;
+  hasExtraTurn?: boolean;
   landingEffect?: {
     type: string;
     tileId?: number;

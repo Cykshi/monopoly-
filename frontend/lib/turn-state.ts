@@ -23,6 +23,7 @@ export interface TurnControlsParams {
   hasWinner?: boolean;
   hasExtraTurn?: boolean;
   consecutiveDoubles?: number;
+  hasPendingDecision?: boolean;
 }
 
 export interface TurnControlsResult {
@@ -46,6 +47,7 @@ export function computeTurnControls(params: TurnControlsParams): TurnControlsRes
     hasWinner = false,
     hasExtraTurn = false,
     consecutiveDoubles = 0,
+    hasPendingDecision = false,
   } = params;
 
   if (!isMyTurn) {
@@ -77,7 +79,7 @@ export function computeTurnControls(params: TurnControlsParams): TurnControlsRes
 
   // Active player's turn
   if (gamePhase === "YOUR TURN" || gamePhase === "ROLLING..." || gamePhase === "MOVING...") {
-    const canRoll = !isRolling && !isMoving && !hasWinner && gamePhase === "YOUR TURN";
+    const canRoll = !isRolling && !isMoving && !hasWinner && !hasPendingDecision && gamePhase === "YOUR TURN";
     const badgeText = (consecutiveDoubles > 0 && gamePhase === "YOUR TURN")
       ? `DOUBLES x${consecutiveDoubles}! ROLL AGAIN`
       : gamePhase;
@@ -93,17 +95,17 @@ export function computeTurnControls(params: TurnControlsParams): TurnControlsRes
   }
 
   // ACTION or END TURN phase
-  const canRollAgain = !hasWinner && !isRolling && !isMoving && hasExtraTurn;
-  const canEndTurn = !hasWinner && (gamePhase === "ACTION" || gamePhase === "END TURN");
-  const badgeText = canRollAgain
+  const canRollAgain = !hasWinner && !isRolling && !isMoving && hasExtraTurn && !hasPendingDecision;
+  const canEndTurn = !hasWinner && !hasPendingDecision && (gamePhase === "ACTION" || gamePhase === "END TURN") && !hasExtraTurn;
+  const badgeText = hasExtraTurn
     ? (consecutiveDoubles > 0 ? `DOUBLES x${consecutiveDoubles}! ROLL AGAIN` : "DOUBLES! ROLL AGAIN")
     : gamePhase;
 
   return {
     canRoll: canRollAgain,
     canEndTurn,
-    showRollButton: canRollAgain,
-    showEndTurnButton: !canRollAgain,
+    showRollButton: hasExtraTurn,
+    showEndTurnButton: !hasExtraTurn,
     showWaitingState: false,
     badgeText,
     waitingText: "",
