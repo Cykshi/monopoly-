@@ -296,6 +296,32 @@ function canBuildEvenly(propertyHouses, tileId, groupType) {
   return true;
 }
 
+// Checks if selling a house from `tileId` violates even-selling rules.
+// Rule: A player cannot sell a house from a property if another property in the same group has MORE houses.
+function canSellEvenly(propertyHouses, tileId, groupType) {
+  const currentHouses = (propertyHouses && Number.isInteger(propertyHouses[tileId]))
+    ? propertyHouses[tileId]
+    : 0;
+  const groupTiles = getGroupTiles(groupType);
+  for (const t of groupTiles) {
+    if (t.id === tileId) continue;
+    const otherHouses = (propertyHouses && Number.isInteger(propertyHouses[t.id]))
+      ? propertyHouses[t.id]
+      : 0;
+    if (otherHouses > currentHouses) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Checks if any property in the given color group (optionally excluding one tile) has houses/hotels.
+function groupHasBuildings(propertyHouses, groupType, excludeTileId = null) {
+  if (!propertyHouses || typeof propertyHouses !== 'object') return false;
+  const groupTiles = getGroupTiles(groupType);
+  return groupTiles.some((t) => t.id !== excludeTileId && (Number(propertyHouses[t.id]) || 0) > 0);
+}
+
 // Computes bank building supply available for purchase.
 // 32 houses, 12 hotels total.
 function getBankBuildingSupply(propertyHouses) {
@@ -335,6 +361,33 @@ function unmortgageCost(tileId) {
   const val = mortgageValue(tileId);
   if (val === null) return null;
   return Math.round(val * (1 + UNMORTGAGE_INTEREST_RATE));
+}
+
+// The standard Monopoly 10% interest fee charged when receiving a mortgaged property via trade or bankruptcy.
+function mortgageTransferFee(tileId) {
+  const val = mortgageValue(tileId);
+  if (val === null || val <= 0) return 0;
+  return Math.round(val * UNMORTGAGE_INTEREST_RATE);
+}
+
+// Total cash a player could raise by selling all their houses/hotels (at 50%) and mortgaging unmortgaged properties.
+function calculateLiquidatableValue(playerId, propertyOwnership, propertyHouses, propertyMortgaged = {}) {
+  if (!propertyOwnership || playerId === undefined || playerId === null) return 0;
+  let total = 0;
+  for (const [tileIdStr, ownerId] of Object.entries(propertyOwnership)) {
+    if (ownerId !== playerId) continue;
+    const tileId = Number(tileIdStr);
+    const houses = (propertyHouses && Number.isInteger(propertyHouses[tileId])) ? propertyHouses[tileId] : 0;
+    for (let level = houses; level > 0; level--) {
+      const ref = sellRefund(tileId, level);
+      if (ref) total += ref;
+    }
+    if (!propertyMortgaged || !propertyMortgaged[tileId]) {
+      const mVal = mortgageValue(tileId);
+      if (mVal && mVal > 0) total += mVal;
+    }
+  }
+  return total;
 }
 
 // Checks if a specific tile is mortgaged.
@@ -389,11 +442,15 @@ module.exports = {
   getGroupTiles,
   hasMonopoly,
   canBuildEvenly,
+  canSellEvenly,
+  groupHasBuildings,
   getBankBuildingSupply,
   MORTGAGE_PERCENT,
   UNMORTGAGE_INTEREST_RATE,
   mortgageValue,
   unmortgageCost,
+  mortgageTransferFee,
+  calculateLiquidatableValue,
   isPropertyMortgaged,
   groupHasMortgage,
 };

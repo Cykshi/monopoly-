@@ -684,8 +684,27 @@ function eliminatePlayer(room, io, player, { reason = 'bankrupt', creditorId = n
   const creditor = creditorId ? findPlayer(room, creditorId) : null;
   for (const [tileId, ownerId] of Object.entries(room.propertyOwnership)) {
     if (ownerId === player.id) {
+      const numericTileId = Number(tileId);
+      const existingHouses = Number.isInteger(room.propertyHouses[tileId]) ? room.propertyHouses[tileId] : 0;
       if (creditor && !creditor.isBankrupt) {
+        // Liquidate any houses/hotels on seized properties at 50% bank refund and credit the creditor.
+        if (existingHouses > 0) {
+          let buildingRefund = 0;
+          for (let level = existingHouses; level > 0; level--) {
+            const ref = board.sellRefund(numericTileId, level);
+            if (ref) buildingRefund += ref;
+          }
+          creditor.money = (Number.isFinite(creditor.money) ? creditor.money : 0) + buildingRefund;
+        }
         room.propertyOwnership[tileId] = creditor.id;
+        // Standard Monopoly 10% mortgage transfer fee when seizing a mortgaged property.
+        if (room.propertyMortgaged && room.propertyMortgaged[tileId]) {
+          const transferFee = board.mortgageTransferFee(numericTileId);
+          if (transferFee > 0) {
+            const available = Number.isFinite(creditor.money) ? creditor.money : 0;
+            creditor.money = Math.max(0, available - transferFee);
+          }
+        }
       } else {
         delete room.propertyOwnership[tileId];
         delete room.propertyMortgaged[tileId];
@@ -1396,11 +1415,33 @@ function leaveRoom(socket, isExplicitLeave = false) {
   // leave (e.g. clicking Leave Room or New Game), invalidate the session token
   // immediately so refresh/reconnect can never restore the left/finished room.
   socketToken.delete(socket.id);
+  let hostChanged = false;
   if (isExplicitLeave && token) {
     sessions.delete(token);
     room.tokens.delete(token);
     if (room.hostToken === token) {
-      room.hostToken = null;
+      // Transfer host role to the next remaining seated, non-bankrupt player so
+      // guests in a lobby/game are never stranded without a host.
+      const nextHost = room.players.find(
+        (p) => !p.isBankrupt && p.sessionToken && room.tokens.has(p.sessionToken)
+      );
+      if (nextHost) {
+        room.hostToken = nextHost.sessionToken;
+        // Update room.hostId to the promoted host's live socket if connected.
+        let promotedSocketId = null;
+        for (const sid of room.sockets) {
+          if (socketToken.get(sid) === nextHost.sessionToken) {
+            promotedSocketId = sid;
+            break;
+          }
+        }
+        room.hostId = promotedSocketId;
+        hostChanged = true;
+        console.log(`👑 Room ${roomId}: promoted Player ${nextHost.id} (${nextHost.name}) to host`);
+      } else {
+        room.hostToken = null;
+        room.hostId = null;
+      }
     }
   }
   socket.to(roomId).emit('room:peer-left', { socketId: socket.id, connectedCount: room.sockets.size });
@@ -1424,6 +1465,21 @@ function leaveRoom(socket, isExplicitLeave = false) {
   } else if (isExplicitLeave && token) {
     // Persist the removal of the departed player's token while others remain.
     persistRoom(room);
+    if (hostChanged) {
+      io.to(roomId).emit('room:players', {
+        players: publicPlayers(room),
+        hostPlayerId: getHostPlayerId(room),
+        isGameStarted: room.isGameStarted === true,
+        isGameOver: room.isGameOver === true,
+        winnerId: room.winnerId ?? null,
+        maxPlayers: room.maxPlayers ?? MAX_PLAYERS_DEFAULT,
+        settings: room.settings ?? { ...DEFAULT_ROOM_SETTINGS },
+        currentTurnPlayerId: room.currentTurnPlayerId,
+        turnDeadline: room.turnDeadline,
+        consecutiveDoubles: room.consecutiveDoubles ?? 0,
+        hasExtraTurn: room.hasExtraTurn === true,
+      });
+    }
   }
 }
 
@@ -2641,6 +2697,31 @@ io.on('connection', (socket) => {
       return reject(ack, 'OWNER_IN_JAIL', `Player ${owner.id} is in jail and cannot collect rent.`);
     }
 
+    // Optional Monopoly asset-liquidation check: when a client opts in with
+    // `allowLiquidation: true` and the player lacks cash on hand but owns enough
+    // houses/unmortgaged properties to cover the rent, refuse immediate
+    // bankruptcy so the player can sell/mortgage assets first.
+    if (payer.money < amount && data.allowLiquidation === true) {
+      const liquidatableValue = board.calculateLiquidatableValue(
+        payer.id,
+        room.propertyOwnership,
+        room.propertyHouses,
+        room.propertyMortgaged
+      );
+      if (payer.money + liquidatableValue >= amount) {
+        const err = {
+          ok: false,
+          code: 'INSUFFICIENT_FUNDS_LIQUIDATE',
+          error: `You owe $${amount} rent (short by $${amount - payer.money}). Sell houses or mortgage properties to pay.`,
+          owed: amount,
+          shortfall: amount - payer.money,
+          liquidatableValue,
+        };
+        if (typeof ack === 'function') ack(err);
+        return;
+      }
+    }
+
     // Replay gate: a duplicated rent frame would move money twice, so the id is
     // claimed before either balance is touched.
     const replayError = actionGate(room, ack, data.actionId);
@@ -3373,11 +3454,6 @@ io.on('connection', (socket) => {
   // could play a card "as" someone else, moving that player's token. The server
   // stamps the authenticated actor into the broadcast so every peer sees the
   // real owner, not the claimed one.
-  // Skill card (Movement Card) usage. The card belongs to a PLAYER, so the user
-  // is taken from the socket rather than from the payload — otherwise any client
-  // could play a card "as" someone else, moving that player's token. The server
-  // stamps the authenticated actor into the broadcast so every peer sees the
-  // real owner, not the claimed one.
   //
   // The card's DISTANCE is a chosen value (1-6), which is different from dice,
   // but it is still a board-changing movement, so it goes through the SAME
@@ -3400,9 +3476,19 @@ io.on('connection', (socket) => {
       return reject(ack, 'CARDS_DISABLED', 'Movement cards are disabled in this game.');
     }
 
+    // Each player only holds one movement card; prevent infinite reuse.
+    if (actor.hasSkillCard === false) {
+      return reject(ack, 'NO_SKILL_CARD', 'You have already used your movement card.');
+    }
+
     // Movement cards cannot be played while in jail.
     if (actor.inJail) {
       return reject(ack, 'IN_JAIL', `Player ${actor.id} is in jail and cannot use movement cards.`);
+    }
+
+    // Cannot use a movement card after already rolling dice in this turn.
+    if (room.hasRolledThisTurn && !room.hasExtraTurn) {
+      return reject(ack, 'ALREADY_ROLLED', 'You have already rolled this turn.');
     }
 
     const movement = data && data.movement;
@@ -3431,18 +3517,23 @@ io.on('connection', (socket) => {
       }
     }
 
+    // Consume the player's movement card authoritatively on the server.
+    actor.hasSkillCard = false;
+
     // Playing a movement card resets consecutive doubles and cancels any extra roll
     room.consecutiveDoubles = 0;
     room.hasExtraTurn = false;
+    room.hasRolledThisTurn = true;
     room.pendingAction = null;
     room.settledCardLanding = null;
 
     // The card becomes the authoritative roll for this player, so the movement
     // it produces is derived server-side by player:moved.
     const roll = room.rollDiceFor(actor.id, 'card', movement);
+    persistRoom(room);
 
-    socket.to(roomId).emit('player:skill-card', { ...data, playerId: actor.id, seq: roll.seq });
-    if (typeof ack === 'function') ack({ ok: true, playerId: actor.id, movement, seq: roll.seq });
+    socket.to(roomId).emit('player:skill-card', { ...data, playerId: actor.id, seq: roll.seq, hasSkillCard: false });
+    if (typeof ack === 'function') ack({ ok: true, playerId: actor.id, movement, seq: roll.seq, hasSkillCard: false });
   }));
 
   // End-of-turn signal. The client says "my turn is over"; the SERVER decides
@@ -3700,6 +3791,10 @@ io.on('connection', (socket) => {
     if (room.propertyMortgaged && room.propertyMortgaged[data.tileId]) {
       return reject(ack, 'PROPERTY_MORTGAGED', `Tile ${data.tileId} is mortgaged and cannot be sold back to the bank.`);
     }
+    const tileObj = board.getTile(data.tileId);
+    if (tileObj && isPropertyTile(data.tileId) && board.groupHasBuildings(room.propertyHouses, tileObj.type, data.tileId)) {
+      return reject(ack, 'GROUP_HAS_HOUSES', 'Sell all houses on other properties in this color group before selling this property.');
+    }
     const price = purchasePrice(data.tileId);
     const houses = room.propertyHouses[data.tileId] || 0;
     if (price === null || !Number.isInteger(houses) || houses < 0 || houses > board.MAX_HOUSES ||
@@ -3762,6 +3857,22 @@ io.on('connection', (socket) => {
     }
     if (currentHouses <= 0) {
       return reject(ack, 'NOTHING_TO_SELL', `Tile ${data.tileId} has no houses to sell.`);
+    }
+
+    // Standard Monopoly even-selling rule: cannot sell from a property if another
+    // property in the same color group has MORE houses.
+    const tile = board.getTile(data.tileId);
+    if (tile && !board.canSellEvenly(room.propertyHouses, data.tileId, tile.type)) {
+      return reject(ack, 'UNEVEN_SELLING', 'Cannot sell: another property in this color group has more houses.');
+    }
+
+    // Standard Monopoly bank-supply rule: downgrading a hotel (5 -> 4 houses)
+    // requires 4 houses to be available in the bank.
+    if (currentHouses === 5) {
+      const supply = board.getBankBuildingSupply(room.propertyHouses);
+      if (supply.availableHouses < 4) {
+        return reject(ack, 'BANK_HOUSES_EXHAUSTED', 'Not enough houses in the bank to downgrade this hotel.');
+      }
     }
 
     const refund = sellRefund(data.tileId, currentHouses);
@@ -4574,19 +4685,31 @@ io.on('connection', (socket) => {
     if (!initiator || !target) {
       return { code: 'UNKNOWN_PLAYER', error: 'Both trade parties must exist in this room.' };
     }
+    if (initiator.isBankrupt || target.isBankrupt) {
+      return { code: 'PLAYER_OUT', error: 'Bankrupt players cannot participate in trades.' };
+    }
 
     const initiatorTiles = Array.isArray(t.initiatorPropertyIds) ? t.initiatorPropertyIds : [];
     const targetTiles = Array.isArray(t.targetPropertyIds) ? t.targetPropertyIds : [];
 
-    // Each offered tile must really belong to the player offering it.
+    // Each offered tile must really belong to the player offering it, and its
+    // color group must not currently have any houses/hotels (standard Monopoly rule).
     for (const tileId of initiatorTiles) {
       if (room.propertyOwnership[tileId] !== t.initiatorId) {
         return { code: 'NOT_OWNER', error: `Player ${t.initiatorId} does not own tile ${tileId}.` };
+      }
+      const tile = board.getTile(tileId);
+      if (tile && board.isPropertyTile(tileId) && board.groupHasBuildings(room.propertyHouses, tile.type)) {
+        return { code: 'GROUP_HAS_BUILDINGS', error: `Sell all buildings in tile ${tileId}'s color group before trading it.` };
       }
     }
     for (const tileId of targetTiles) {
       if (room.propertyOwnership[tileId] !== t.targetId) {
         return { code: 'NOT_OWNER', error: `Player ${t.targetId} does not own tile ${tileId}.` };
+      }
+      const tile = board.getTile(tileId);
+      if (tile && board.isPropertyTile(tileId) && board.groupHasBuildings(room.propertyHouses, tile.type)) {
+        return { code: 'GROUP_HAS_BUILDINGS', error: `Sell all buildings in tile ${tileId}'s color group before trading it.` };
       }
     }
 
@@ -4608,6 +4731,25 @@ io.on('connection', (socket) => {
     }
     if (targetMoney > target.money) {
       return { code: 'INSUFFICIENT_FUNDS', error: `Player ${t.targetId} offered $${targetMoney} but has $${target.money}.` };
+    }
+    // Standard Monopoly 10% mortgage transfer fee when receiving mortgaged properties.
+    let initiatorTransferFee = 0;
+    for (const tileId of targetTiles) {
+      if (room.propertyMortgaged && room.propertyMortgaged[tileId]) {
+        initiatorTransferFee += board.mortgageTransferFee(tileId);
+      }
+    }
+    let targetTransferFee = 0;
+    for (const tileId of initiatorTiles) {
+      if (room.propertyMortgaged && room.propertyMortgaged[tileId]) {
+        targetTransferFee += board.mortgageTransferFee(tileId);
+      }
+    }
+    if (initiator.money - initiatorMoney + targetMoney < initiatorTransferFee) {
+      return { code: 'INSUFFICIENT_FUNDS_MORTGAGE_FEE', error: `Player ${t.initiatorId} cannot cover the $${initiatorTransferFee} mortgage transfer fee.` };
+    }
+    if (target.money - targetMoney + initiatorMoney < targetTransferFee) {
+      return { code: 'INSUFFICIENT_FUNDS_MORTGAGE_FEE', error: `Player ${t.targetId} cannot cover the $${targetTransferFee} mortgage transfer fee.` };
     }
     return null; // valid
   };
@@ -4751,14 +4893,32 @@ io.on('connection', (socket) => {
     // common case for a straight property swap.
     const im = t.initiatorMoney === undefined ? 0 : t.initiatorMoney;
     const tm = t.targetMoney === undefined ? 0 : t.targetMoney;
-    if (initiator) initiator.money = initiator.money - im + tm;
-    if (target) target.money = target.money - tm + im;
+    let initiatorTransferFee = 0;
+    for (const tileId of t.targetPropertyIds) {
+      if (room.propertyMortgaged && room.propertyMortgaged[tileId]) {
+        initiatorTransferFee += board.mortgageTransferFee(tileId);
+      }
+    }
+    let targetTransferFee = 0;
+    for (const tileId of t.initiatorPropertyIds) {
+      if (room.propertyMortgaged && room.propertyMortgaged[tileId]) {
+        targetTransferFee += board.mortgageTransferFee(tileId);
+      }
+    }
+    if (initiator) initiator.money = initiator.money - im + tm - initiatorTransferFee;
+    if (target) target.money = target.money - tm + im - targetTransferFee;
 
     // Trade completion moves money AND tiles — one of the clearest "meaningful
     // state change" cases the phase called out. Persist it.
     persistRoom(room);
-    socket.to(roomId).emit('trade:accepted', data);
-    if (typeof ack === 'function') ack({ ok: true });
+    const acceptPayload = {
+      ...data,
+      initiatorMoney: initiator ? initiator.money : null,
+      targetMoney: target ? target.money : null,
+      mortgageTransferFees: { initiator: initiatorTransferFee, target: targetTransferFee },
+    };
+    socket.to(roomId).emit('trade:accepted', acceptPayload);
+    if (typeof ack === 'function') ack({ ok: true, ...acceptPayload });
   }));
 
   socket.on('trade:rejected', withRoom((room, roomId, data, ack) => {
@@ -4817,12 +4977,15 @@ io.on('connection', (socket) => {
 
     // Rebuild the message from server-known fields. `senderName` and `senderId`
     // are IGNORED if present — the authenticated actor supplies both.
+    const now = Date.now();
     const clean = {
-      id: normalizeId(msg && msg.id) || `m${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      id: normalizeId(msg && msg.id) || `m${now}-${Math.random().toString(36).slice(2, 8)}`,
       senderId: actor.id,
       senderName: actor.name,
+      senderColor: actor.color || '#a855f7',
       text,
-      at: Date.now(),
+      at: now,
+      timestamp: new Date(now).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
 
     room.addChatMessage(clean);

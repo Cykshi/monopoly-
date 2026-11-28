@@ -123,9 +123,22 @@ const observe = (socket, event) => {
   assert.equal((await ack(A, 'house:upgraded', { tileId: 1, playerId: 1, houses: 0, actionId: actionId() })).code, 'BAD_BUILD');
   assert.equal((await sync(A)).propertyHouses[1], 3);
 
+  // Selling tile 1 while sibling tile 26 still has houses must be rejected (no orphaned houses)
+  assert.equal((await sale(A, 'property:sold', 1)).code, 'GROUP_HAS_HOUSES');
+  // Selling unevenly from tile 1 (3 houses) while tile 26 has 4 houses must be rejected
+  assert.equal((await sale(A, 'house:sold', 1)).code, 'UNEVEN_SELLING');
+
+  // Clear sibling tile 26's houses evenly (4 -> 3 -> 2 -> 1 -> 0) and tile 1 (3 -> 2 -> 1 -> 0)
+  assert.equal((await sale(A, 'house:sold', 26)).houses, 3);
+  assert.equal((await sale(A, 'house:sold', 26)).houses, 2);
+  assert.equal((await sale(A, 'house:sold', 1)).houses, 2);
+  assert.equal((await sale(A, 'house:sold', 26)).houses, 1);
+  assert.equal((await sale(A, 'house:sold', 1)).houses, 1);
+  assert.equal((await sale(A, 'house:sold', 26)).houses, 0);
+
   before = money(await sync(A));
   const propertyId = actionId();
-  const expected = Math.floor(board.purchasePrice(1) / 2) + [1, 2, 3].reduce((sum, level) => sum + board.sellRefund(1, level), 0);
+  const expected = Math.floor(board.purchasePrice(1) / 2) + [1].reduce((sum, level) => sum + board.sellRefund(1, level), 0);
   const sold = await sale(A, 'property:sold', 1, { ...malicious, actionId: propertyId, ownerId: 2 });
   assert.deepEqual({ refund: sold.refund, money: sold.money, houses: sold.houses, ownerId: sold.ownerId },
     { refund: expected, money: before + expected, houses: 0, ownerId: null });

@@ -259,10 +259,18 @@ const cleanup = async (roomId) => {
   let distTo3 = (3 - p1Pos + 40) % 40;
   if (distTo3 === 0) distTo3 = 40;
 
-  // Walk in steps of up to 6 using skill-card
+  // Walk onto tile 3 using forced dice rolls (avoiding repeating single-use skill cards)
   while (distTo3 > 0) {
-    const step = Math.min(distTo3, 6);
-    await emitAck(A, 'player:skill-card', { movement: step, playerId: 1 });
+    const step = Math.min(distTo3, 12);
+    const d1 = Math.max(1, Math.floor(step / 2));
+    const d2 = step - d1;
+    if (step === 1) {
+      await emitAck(A, 'player:rolled', { playerId: 1, _testForcedDice: [0, 1] });
+    } else if (d1 === d2 && step >= 3) {
+      await emitAck(A, 'player:rolled', { playerId: 1, _testForcedDice: [d1 - 1, d2 + 1] });
+    } else {
+      await emitAck(A, 'player:rolled', { playerId: 1, _testForcedDice: [d1, d2] });
+    }
     await emitAck(A, 'player:moved', { playerId: 1, actionId: newActionId() });
     distTo3 -= step;
     if (distTo3 > 0) {

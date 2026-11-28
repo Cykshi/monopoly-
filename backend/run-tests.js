@@ -95,6 +95,7 @@ const ONLINE_SUITES = [
   'test-turn-fairness.js',
   'test-gameplay-flow.js',
   'test-new-game-flow.js',
+  'test-monopoly-rules-and-bugs.js',
 ];
 
 const onlyOffline = process.argv.includes('--offline');

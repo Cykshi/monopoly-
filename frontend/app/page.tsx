@@ -1965,10 +1965,18 @@ export default function GameBoard() {
       const p1 = playersRef.current.find((p) => p.id === data.trade.initiatorId);
       const p2 = playersRef.current.find((p) => p.id === data.trade.targetId);
       if (p1 && p2) {
+        const nextInitiatorMoney =
+          typeof (data as { initiatorMoney?: number }).initiatorMoney === "number"
+            ? (data as { initiatorMoney?: number }).initiatorMoney!
+            : p1.money - data.trade.initiatorMoney + data.trade.targetMoney;
+        const nextTargetMoney =
+          typeof (data as { targetMoney?: number }).targetMoney === "number"
+            ? (data as { targetMoney?: number }).targetMoney!
+            : p2.money - data.trade.targetMoney + data.trade.initiatorMoney;
         setPlayers((prev) =>
           prev.map((p) => {
-            if (p.id === p1.id) return { ...p, money: p.money - data.trade.initiatorMoney + data.trade.targetMoney };
-            if (p.id === p2.id) return { ...p, money: p.money - data.trade.targetMoney + data.trade.initiatorMoney };
+            if (p.id === p1.id) return { ...p, money: nextInitiatorMoney };
+            if (p.id === p2.id) return { ...p, money: nextTargetMoney };
             return p;
           })
         );
@@ -1993,8 +2001,23 @@ export default function GameBoard() {
     });
 
     newSocket.on("chat:message", (msg: ChatMessage) => {
-      setChatMessages((prev) => [...prev, msg]);
-      if (!isChatOpenRef.current) {
+      const senderMatch = playersRef.current.find((p) => p.id === msg.senderId);
+      const normalizedMsg: ChatMessage = {
+        ...msg,
+        senderColor: msg.senderColor || senderMatch?.color || "#a855f7",
+        timestamp:
+          msg.timestamp ||
+          new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      };
+      let wasExisting = false;
+      setChatMessages((prev) => {
+        if (prev.some((m) => m.id === normalizedMsg.id)) {
+          wasExisting = true;
+          return prev.map((m) => (m.id === normalizedMsg.id ? normalizedMsg : m));
+        }
+        return [...prev, normalizedMsg];
+      });
+      if (!wasExisting && !isChatOpenRef.current && msg.senderId !== myPlayerIdRef.current) {
         setUnreadChatCount((prev) => prev + 1);
       }
     });
@@ -2178,8 +2201,11 @@ export default function GameBoard() {
     // re-renders its picker from it, which is how a swatch greys out the instant
     // someone else claims it. It also carries isGameStarted, so the lock arrives
     // from the server rather than being inferred locally.
-    newSocket.on("room:players", (data: { players?: Player[]; isGameStarted?: boolean; maxPlayers?: number; settings?: RestoredRoomSettings; isGameOver?: boolean; winnerId?: number | null; currentTurnPlayerId?: number | null; turnDeadline?: number | null }) => {
+    newSocket.on("room:players", (data: { players?: Player[]; hostPlayerId?: number | null; isGameStarted?: boolean; maxPlayers?: number; settings?: RestoredRoomSettings; isGameOver?: boolean; winnerId?: number | null; currentTurnPlayerId?: number | null; turnDeadline?: number | null }) => {
       if (!socketRoomRef.current) return;
+      if (typeof data?.hostPlayerId === "number" && myPlayerIdRef.current !== null) {
+        setRoomRole(data.hostPlayerId === myPlayerIdRef.current ? "host" : "guest");
+      }
       if (typeof data?.maxPlayers === "number") setMaxPlayers(data.maxPlayers);
       if (data?.settings) {
         const s = data.settings;
@@ -4064,7 +4090,7 @@ export default function GameBoard() {
     if (e) e.preventDefault();
     if (!chatInput.trim()) return;
 
-    const sender = currentPlayer || players[0];
+    const sender = myPlayer || currentPlayer || players[0];
     const newMsg: ChatMessage = {
       id: `${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
       senderId: sender?.id || 1,
@@ -4666,8 +4692,8 @@ export default function GameBoard() {
           Which swatches are available comes from the SERVER roster (room:players),
           so a colour someone else already holds is disabled the moment they take it. */}
       {!!roomId && !isRestoringSession && (!hasEnteredGame || (!mySeat?.color && !identityLocked)) && (
-        <div className="fixed inset-0 z-[9998] flex items-center justify-center bg-[#050508] p-3 sm:p-4 md:p-[2vmin] overflow-y-auto">
-          <div className="w-full max-w-[520px] md:w-[62vmin] max-h-[96dvh] overflow-y-auto my-auto rounded-3xl md:rounded-[2.2vmin] border border-white/12 bg-[#0f0c16]/95 p-5 sm:p-6 md:p-[3.2vmin] shadow-[0_0_8vmin_rgba(139,92,246,0.35)] backdrop-blur-md">
+        <div className="fixed inset-0 z-[9998] flex items-center justify-center bg-[#030306] p-3 sm:p-4 md:p-[2vmin] overflow-y-auto">
+          <div className="w-full max-w-[520px] md:w-[62vmin] max-h-[96dvh] overflow-y-auto my-auto rounded-3xl md:rounded-[2.2vmin] border border-purple-500/20 bg-[#0b0812] p-5 sm:p-6 md:p-[3.2vmin] shadow-[0_0_5vmin_rgba(139,92,246,0.38),0_0_12vmin_rgba(88,28,135,0.22)] backdrop-blur-md">
             <h1 className="text-center text-2xl sm:text-3xl md:text-[3.2vmin] font-black uppercase tracking-widest text-white drop-shadow-[0_0_2vmin_rgba(255,255,255,0.25)]">
               CHOOSE YOUR COLOR
             </h1>
@@ -4694,10 +4720,10 @@ export default function GameBoard() {
                     title={isTaken ? "Taken by another player" : isSelected ? "Selected color" : `Choose ${name}`}
                     className={`group relative flex flex-col items-center justify-center gap-1.5 md:gap-[0.6vmin] min-h-[72px] sm:min-h-[82px] md:min-h-[10vmin] rounded-2xl md:rounded-[1.6vmin] border p-3 md:p-[1.2vmin] transition-all active:scale-95 ${shaking ? "swatch-shake" : ""} ${
                       isTaken
-                        ? "cursor-not-allowed border-white/5 bg-white/[0.01] opacity-40"
+                        ? "cursor-not-allowed border-purple-950/60 bg-[#07050c] opacity-40"
                         : isSelected
-                          ? "cursor-pointer border-purple-400 bg-purple-500/20 shadow-[0_0_3vmin_rgba(168,85,247,0.55)] scale-[1.04]"
-                          : "cursor-pointer border-white/12 bg-white/[0.03] hover:scale-[1.04] hover:border-white/35 hover:bg-white/[0.06]"
+                          ? "cursor-pointer border-purple-400/70 bg-purple-950/50 shadow-[0_0_2.8vmin_rgba(168,85,247,0.45)] scale-[1.04]"
+                          : "cursor-pointer border-purple-500/15 bg-[#120d1d] hover:scale-[1.04] hover:border-purple-400/40 hover:bg-[#191229]"
                     }`}
                   >
                     {/* Token piece representation */}
@@ -4706,11 +4732,6 @@ export default function GameBoard() {
                         { color: hex, mood: "happy", isCurrentPlayer: false, id: 0 },
                         "clamp(42px, 8vmin, 62px)",
                         { dimmed: isTaken, glow: isSelected }
-                      )}
-                      {isTaken && (
-                        <span className="absolute inset-0 flex items-center justify-center text-xl md:text-[2.6vmin] font-black text-red-400/90 drop-shadow-[0_0.2vmin_0.3vmin_rgba(0,0,0,0.95)]">
-                          ✕
-                        </span>
                       )}
                     </div>
                     <span
@@ -4752,7 +4773,7 @@ export default function GameBoard() {
                   {isEnteringGame ? "ENTERING GAME..." : "ENTER GAME"}
                 </button>
               ) : (
-                <div className="w-full rounded-xl md:rounded-[1.2vmin] border border-white/10 bg-white/[0.03] px-4 py-3 md:px-[2vmin] md:py-[1.4vmin] text-center text-xs md:text-[1.2vmin] font-bold uppercase tracking-widest text-gray-500">
+                <div className="w-full rounded-xl md:rounded-[1.2vmin] border border-purple-500/15 bg-[#090710] px-4 py-3 md:px-[2vmin] md:py-[1.4vmin] text-center text-xs md:text-[1.2vmin] font-bold uppercase tracking-widest text-gray-500">
                   Select a color to continue
                 </div>
               )}
@@ -4806,6 +4827,11 @@ export default function GameBoard() {
 
       <div className="flex flex-col flex-1 min-h-0 w-full lg:flex-row lg:h-[96vmin] items-center justify-center gap-3 lg:gap-[1.6vmin]">
         {/* ================= LEFT SIDEBAR - PROPERTIES YOU OWN ================= */}
+        {(() => {
+          const sidebarPlayer = myPlayer || players[0];
+          const myRecent = actionLog.filter((msg) => isBalanceRelevant(msg, sidebarPlayer.name)).slice(0, 5);
+          const myProperties = BOARD_TILES.filter((t) => propertyOwnership[t.id] === sidebarPlayer.id);
+          return (
         <div className={`w-full max-w-[500px] lg:w-[32vmin] flex h-full max-h-full min-h-0 lg:max-h-[96vmin] flex-col self-center lg:self-start rounded-2xl lg:rounded-[1.4vmin] border border-white/10 bg-[#0f0c16]/95 p-3 lg:p-[1.1vmin] shadow-[0_0_2vmin_rgba(139,92,246,0.12)] overflow-y-auto ${mobileTab === "properties" ? "flex" : "hidden lg:flex"}`}>
           {/* Balance card - total cash on hand plus the player's own recent
               gains/losses (green for +, red for -), pulled straight out of
@@ -4818,13 +4844,10 @@ export default function GameBoard() {
             <div className="flex items-center justify-between px-1 md:px-[0.2vmin]">
               <span className="text-xs md:text-[1.15vmin] font-black uppercase tracking-widest text-gray-300">Balance</span>
               <span className="text-lg md:text-[1.9vmin] font-black tracking-tight text-emerald-400">
-                ${players[0].money.toLocaleString()}
+                ${sidebarPlayer.money.toLocaleString()}
               </span>
             </div>
-            {(() => {
-              const myRecent = actionLog.filter((msg) => isBalanceRelevant(msg, players[0].name)).slice(0, 5);
-              if (myRecent.length === 0) return null;
-              return (
+            {myRecent.length > 0 && (
                 <div className="mt-1.5 md:mt-[0.7vmin] flex flex-col gap-1 md:gap-[0.35vmin] border-t border-white/10 pt-1.5 md:pt-[0.6vmin]">
                   {myRecent.map((msg, i) => (
                     <p key={i} className="truncate px-1 md:px-[0.2vmin] text-xs md:text-[1.15vmin] font-semibold leading-snug text-gray-200">
@@ -4832,25 +4855,19 @@ export default function GameBoard() {
                     </p>
                   ))}
                 </div>
-              );
-            })()}
+            )}
           </div>
 
           <div className="mb-2 md:mb-[0.8vmin] flex items-center gap-1.5 md:gap-[0.5vmin] px-1 md:px-[0.3vmin]">
-            <span className="h-2.5 w-2.5 md:h-[1vmin] md:w-[1vmin] rounded-full" style={{ backgroundColor: players[0].color }} />
+            <span className="h-2.5 w-2.5 md:h-[1vmin] md:w-[1vmin] rounded-full" style={{ backgroundColor: sidebarPlayer.color }} />
             <h2 className="text-xs md:text-[1.4vmin] font-black uppercase tracking-widest text-white">My Properties</h2>
           </div>
 
-          {(() => {
-            const myProperties = BOARD_TILES.filter((t) => propertyOwnership[t.id] === players[0].id);
-            if (myProperties.length === 0) {
-              return (
+          {myProperties.length === 0 ? (
                 <p className="mt-2 md:mt-[1vmin] px-1 md:px-[0.3vmin] text-xs md:text-[1vmin] leading-snug text-gray-500">
                   You don&apos;t own any properties yet. Buy one when you land on it!
                 </p>
-              );
-            }
-            return (
+            ) : (
               <div className="flex flex-col gap-2 md:gap-[0.8vmin]">
                 {myProperties.map((tile) => {
                   const houses = propertyHouses[tile.id] || 0;
@@ -4893,9 +4910,10 @@ export default function GameBoard() {
                   );
                 })}
               </div>
-            );
-          })()}
+          )}
         </div>
+          );
+        })()}
 
         <div
           className={`relative grid aspect-square w-[min(96vw,calc(100dvh-130px))] max-w-[96vmin] h-[min(96vw,calc(100dvh-130px))] max-h-[96vmin] lg:h-[96vmin] lg:w-[96vmin] shrink-0 rounded-2xl md:rounded-[2vmin] border-[0.3vmin] border-indigo-400/30 bg-[#0f0c16] p-[0.4vmin] shadow-[0_0_5vmin_rgba(139,92,246,0.15),inset_0_0_0_0.15vmin_rgba(255,255,255,0.06)] ${mobileTab === "board" ? "grid" : "hidden lg:grid"}`}
