@@ -669,8 +669,8 @@ export default function GameBoard() {
 
   const [gamePhase, setGamePhase] = useState<"YOUR TURN" | "ROLLING..." | "MOVING..." | "ACTION" | "END TURN">("YOUR TURN");
   const [winner, setWinner] = useState<Player | null>(null);
-  // Mobile tab view state: "board" | "properties" | "players"
-  const [mobileTab, setMobileTab] = useState<"board" | "properties" | "players">("board");
+  // Mobile tab view state: "board" | "players"
+  const [mobileTab, setMobileTab] = useState<"board" | "players">("board");
   const [escapingIds, setEscapingIds] = useState<number[]>([]);
   const [selectedPlayerId, setSelectedPlayerId] = useState<number | null>(null);
   const [restHousePot, setRestHousePot] = useState(0);
@@ -4907,15 +4907,6 @@ export default function GameBoard() {
           {/* Mobile Top Navigation Tabs (under 1024px) */}
           <div className="flex lg:hidden w-full items-center justify-between gap-1.5 p-1.5 bg-[#0f0c16]/95 border-b border-white/10 shrink-0 sticky top-0 z-[80] backdrop-blur-md">
         <button
-          onClick={() => setMobileTab("properties")}
-          className={`flex-1 flex items-center justify-center min-h-[44px] py-2 px-1 text-xs sm:text-sm font-black uppercase rounded-xl border transition-all active:scale-95 cursor-pointer ${mobileTab === "properties"
-              ? "border-emerald-400 bg-emerald-500/20 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.4)]"
-              : "border-white/10 bg-white/5 text-gray-300"
-            }`}
-        >
-          🏰 Properties
-        </button>
-        <button
           onClick={() => setMobileTab("board")}
           className={`flex-1 flex items-center justify-center min-h-[44px] py-2 px-1 text-xs sm:text-sm font-black uppercase rounded-xl border transition-all active:scale-95 cursor-pointer ${mobileTab === "board"
               ? "border-indigo-400 bg-indigo-500/20 text-indigo-200 shadow-[0_0_12px_rgba(99,102,241,0.4)]"
@@ -4942,7 +4933,7 @@ export default function GameBoard() {
           const myRecent = actionLog.filter((msg) => isBalanceRelevant(msg, sidebarPlayer.name)).slice(0, 5);
           const myProperties = BOARD_TILES.filter((t) => propertyOwnership[t.id] === sidebarPlayer.id);
           return (
-        <div className={`w-full max-w-[500px] lg:w-[32vmin] flex h-full max-h-full min-h-0 lg:max-h-[96vmin] flex-col self-center lg:self-start rounded-2xl lg:rounded-[1.4vmin] border border-white/10 bg-[#0f0c16]/95 p-3 lg:p-[1.1vmin] shadow-[0_0_2vmin_rgba(139,92,246,0.12)] overflow-y-auto ${mobileTab === "properties" ? "flex" : "hidden lg:flex"}`}>
+        <div className="hidden lg:flex w-full max-w-[500px] lg:w-[32vmin] h-full max-h-full min-h-0 lg:max-h-[96vmin] flex-col self-center lg:self-start rounded-2xl lg:rounded-[1.4vmin] border border-white/10 bg-[#0f0c16]/95 p-3 lg:p-[1.1vmin] shadow-[0_0_2vmin_rgba(139,92,246,0.12)] overflow-y-auto">
           {/* Balance card - total cash on hand plus the player's own recent
               gains/losses (green for +, red for -), pulled straight out of
               the shared action log so it never drifts out of sync with it.
