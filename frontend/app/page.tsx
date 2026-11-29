@@ -5026,7 +5026,7 @@ export default function GameBoard() {
         })()}
 
         <div
-          className={`relative grid aspect-square w-[min(96vw,calc(100dvh-130px))] max-w-[96vmin] h-[min(96vw,calc(100dvh-130px))] max-h-[96vmin] lg:h-[96vmin] lg:w-[96vmin] shrink-0 rounded-2xl md:rounded-[2vmin] border-[0.3vmin] border-indigo-400/30 bg-[#0f0c16] p-[0.4vmin] shadow-[0_0_5vmin_rgba(139,92,246,0.15),inset_0_0_0_0.15vmin_rgba(255,255,255,0.06)] ${mobileTab === "board" ? "grid" : "hidden lg:grid"}`}
+          className={`relative grid aspect-square w-[min(96vw,calc(100dvh-205px))] max-w-[96vmin] h-[min(96vw,calc(100dvh-205px))] max-h-[96vmin] lg:h-[96vmin] lg:w-[96vmin] shrink-0 rounded-2xl md:rounded-[2vmin] border-[0.3vmin] border-indigo-400/30 bg-[#0f0c16] p-[0.4vmin] shadow-[0_0_5vmin_rgba(139,92,246,0.15),inset_0_0_0_0.15vmin_rgba(255,255,255,0.06)] ${mobileTab === "board" ? "grid" : "hidden lg:grid"}`}
           style={{
             gridTemplateColumns: `${CORNER_FR}fr repeat(9, 1fr) ${CORNER_FR}fr`,
             gridTemplateRows: `${CORNER_FR}fr repeat(9, 1fr) ${CORNER_FR}fr`,
@@ -6718,6 +6718,112 @@ export default function GameBoard() {
             </div>
           )}
         </div>
+
+        {/* ================= MOBILE PLAYER HUD (MONEY & CARDS NEAR BOARD) =================
+            Shown only on phone/tablet (< lg) while viewing the Board tab so the
+            player's cash balance and cards (Movement Card, Jail Free, and owned
+            property cards) stay visible right near the board without switching tabs. */}
+        {mobileTab === "board" && (() => {
+          const hudPlayer = myPlayer || players[0];
+          const hudProperties = BOARD_TILES.filter((t) => propertyOwnership[t.id] === hudPlayer.id);
+          const canUseMoveCard =
+            isMyTurn &&
+            enableMovementCards &&
+            hasSkillCard &&
+            !isRolling &&
+            !isMoving &&
+            gamePhase === "YOUR TURN" &&
+            !winner &&
+            !hudPlayer.inJail &&
+            !hudPlayer.isResting;
+          return (
+            <div className="flex lg:hidden w-full max-w-[500px] shrink-0 flex-col gap-1.5 rounded-2xl border border-purple-500/25 bg-[#0f0c16]/95 px-3 py-2 shadow-[0_0_2.5vmin_rgba(139,92,246,0.2)]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className="h-2.5 w-2.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: hudPlayer.color }}
+                  />
+                  <span className="truncate text-xs font-black uppercase tracking-wider text-gray-200">
+                    {hudPlayer.name}
+                  </span>
+                  <span className="font-mono text-base font-black tracking-tight text-emerald-400">
+                    ${hudPlayer.money.toLocaleString()}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {enableMovementCards && (
+                    <button
+                      type="button"
+                      onClick={openSkillCard}
+                      disabled={!canUseMoveCard}
+                      className={`rounded-lg border px-2 py-1 text-[10px] font-black uppercase tracking-wider transition ${
+                        hasSkillCard
+                          ? canUseMoveCard
+                            ? "border-emerald-400/70 bg-emerald-500/20 text-emerald-200 shadow-[0_0_10px_rgba(16,185,129,0.35)] cursor-pointer active:scale-95"
+                            : "border-emerald-500/30 bg-emerald-950/40 text-emerald-300/80 cursor-default"
+                          : "border-white/10 bg-white/5 text-gray-500 cursor-default"
+                      }`}
+                    >
+                      🃏 {hasSkillCard ? "Card" : "Used"}
+                    </button>
+                  )}
+                  {(hudPlayer.jailCards ?? 0) > 0 && (
+                    <span className="rounded-lg border border-amber-400/50 bg-amber-500/15 px-2 py-1 text-[10px] font-black uppercase tracking-wider text-amber-200">
+                      🔓 Jail ×{hudPlayer.jailCards}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                {hudProperties.length === 0 ? (
+                  <span className="text-[11px] font-semibold text-gray-500">
+                    No property cards yet
+                  </span>
+                ) : (
+                  hudProperties.map((tile) => {
+                    const houses = propertyHouses[tile.id] || 0;
+                    const isHotel = houses >= 5;
+                    const isMortgaged = Boolean(propertyMortgaged[tile.id]);
+                    return (
+                      <button
+                        key={tile.id}
+                        type="button"
+                        onClick={() => setActiveModal(tile)}
+                        className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-left transition active:scale-95 cursor-pointer ${
+                          isMortgaged
+                            ? "border-amber-500/40 bg-amber-950/30 opacity-75"
+                            : "border-purple-400/25 bg-white/[0.05] hover:border-purple-400/50"
+                        }`}
+                      >
+                        {tile.countryCode ? (
+                          <div className="h-3.5 w-5 shrink-0 overflow-hidden rounded-sm border border-white/20">
+                            <Flag code={tile.countryCode} className="h-full w-full object-cover" />
+                          </div>
+                        ) : (
+                          <span className="text-xs leading-none">{tile.icon}</span>
+                        )}
+                        <span className="max-w-[84px] truncate text-[10px] font-black uppercase text-white">
+                          {tile.name}
+                        </span>
+                        {houses > 0 && (
+                          <span className="text-[10px] font-bold text-emerald-300">
+                            {isHotel ? "🏨" : `🏠${houses > 1 ? houses : ""}`}
+                          </span>
+                        )}
+                        {isMortgaged && (
+                          <span className="text-[9px] font-black uppercase text-amber-300">M</span>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* ================= RIGHT SIDEBAR - ALL PLAYERS & THEIR CARDS ================= */}
         <div className={`w-full max-w-[500px] lg:w-full lg:min-w-[36vmin] flex h-full max-h-full min-h-0 lg:h-[96vmin] lg:flex-1 flex-col self-center lg:self-start overflow-hidden lg:overflow-y-auto rounded-2xl lg:rounded-[1.4vmin] border border-white/10 bg-[#0f0c16]/95 p-3 lg:p-[1.3vmin] shadow-[0_0_2vmin_rgba(139,92,246,0.12)] ${mobileTab === "players" ? "flex" : "hidden lg:flex"}`}>
