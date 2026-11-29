@@ -673,6 +673,7 @@ export default function GameBoard() {
   const [mobileTab, setMobileTab] = useState<"board" | "players">("board");
   const [escapingIds, setEscapingIds] = useState<number[]>([]);
   const [selectedPlayerId, setSelectedPlayerId] = useState<number | null>(null);
+  const [hostPlayerId, setHostPlayerId] = useState<number | null>(null);
   const [restHousePot, setRestHousePot] = useState(0);
 
   // Game Setup & Settings states (editable before game start, locked after)
@@ -1234,6 +1235,9 @@ export default function GameBoard() {
     setIsStartingGame(false);
     setIsGameStarted(next.isGameStarted);
     setServerGameStarted(next.isGameStarted);
+    if (typeof (restored as { hostPlayerId?: number | null })?.hostPlayerId === "number") {
+      setHostPlayerId((restored as { hostPlayerId?: number | null }).hostPlayerId!);
+    }
     if (next.role) {
       setRoomRole(next.role);
     }
@@ -1313,6 +1317,9 @@ export default function GameBoard() {
     // drift correction for an already-known player, not an identity restore.
     // The one exception is the server's game-started flag, which is a monotonic
     // fact (once true it stays true) and is what the name/colour lock reads.
+    if (typeof (restored as { hostPlayerId?: number | null })?.hostPlayerId === "number") {
+      setHostPlayerId((restored as { hostPlayerId?: number | null }).hostPlayerId!);
+    }
     if (restored.isGameStarted === true) {
       isGameStartedRef.current = true;
       setIsGameStarted(true);
@@ -1398,6 +1405,7 @@ export default function GameBoard() {
     setIsMoving(false);
     setUnreadChatCount(0);
     setSelectedPlayerId(null);
+    setHostPlayerId(null);
     setGamePhase("YOUR TURN");
     updateBrowserUrlWithRoom(null);
     setInviteCode(null);
@@ -2162,6 +2170,11 @@ export default function GameBoard() {
         }
       }
       if (typeof data.state?.maxPlayers === "number") setMaxPlayers(data.state.maxPlayers);
+      if (typeof (data.state as { hostPlayerId?: number | null })?.hostPlayerId === "number") {
+        setHostPlayerId((data.state as { hostPlayerId?: number | null }).hostPlayerId!);
+      } else if (data.role === "host" && myPlayerIdRef.current !== null) {
+        setHostPlayerId(myPlayerIdRef.current);
+      }
       if (typeof data.state?.turnDeadline === "number") setTurnDeadline(data.state.turnDeadline);
       // Persist the server-issued session token keyed by room code so a refresh
       // can rejoin the same player instead of becoming a stranger.
@@ -2215,8 +2228,11 @@ export default function GameBoard() {
     // from the server rather than being inferred locally.
     newSocket.on("room:players", (data: { players?: Player[]; hostPlayerId?: number | null; isGameStarted?: boolean; maxPlayers?: number; settings?: RestoredRoomSettings; isGameOver?: boolean; winnerId?: number | null; currentTurnPlayerId?: number | null; turnDeadline?: number | null }) => {
       if (!socketRoomRef.current) return;
-      if (typeof data?.hostPlayerId === "number" && myPlayerIdRef.current !== null) {
-        setRoomRole(data.hostPlayerId === myPlayerIdRef.current ? "host" : "guest");
+      if (typeof data?.hostPlayerId === "number") {
+        setHostPlayerId(data.hostPlayerId);
+        if (myPlayerIdRef.current !== null) {
+          setRoomRole(data.hostPlayerId === myPlayerIdRef.current ? "host" : "guest");
+        }
       }
       if (typeof data?.maxPlayers === "number") setMaxPlayers(data.maxPlayers);
       if (data?.settings) {
@@ -5016,8 +5032,101 @@ export default function GameBoard() {
           );
         })()}
 
+        {/* ================= CENTER COLUMN: PLAYERS BAR + BOARD + MOBILE HUD ================= */}
         <div
-          className={`relative grid aspect-square w-[min(96vw,calc(100dvh-205px))] max-w-[96vmin] h-[min(96vw,calc(100dvh-205px))] max-h-[96vmin] lg:h-[96vmin] lg:w-[96vmin] shrink-0 rounded-2xl md:rounded-[2vmin] border-[0.3vmin] border-indigo-400/30 bg-[#0f0c16] p-[0.4vmin] shadow-[0_0_5vmin_rgba(139,92,246,0.15),inset_0_0_0_0.15vmin_rgba(255,255,255,0.06)] ${mobileTab === "board" ? "grid" : "hidden lg:grid"}`}
+          className={`flex flex-col items-center justify-center gap-2 lg:gap-[0.8vmin] shrink-0 w-full max-w-[500px] lg:w-auto lg:max-w-none ${mobileTab === "board" ? "flex" : "hidden lg:flex"}`}
+        >
+          {/* Players bar directly above the board (visible on BOTH laptop and phone).
+              Highlights the active turn player, labels the host with a HOST badge
+              in front of their name, and clicking any player highlights all of their
+              owned cards on the board. */}
+          {(() => {
+            const effectiveHostId = hostPlayerId ?? (roomRole === "host" && myPlayerId !== null ? myPlayerId : players[0]?.id ?? 1);
+            return (
+              <div className="flex w-full lg:w-[88vmin] shrink-0 flex-wrap items-center justify-center gap-1.5 lg:gap-[0.65vmin] rounded-2xl lg:rounded-[1.2vmin] border border-purple-500/25 bg-[#0f0c16]/95 px-2.5 py-2 lg:px-[1vmin] lg:py-[0.65vmin] shadow-[0_0_2.4vmin_rgba(139,92,246,0.2)]">
+                {players.map((player) => {
+                  const isPlaying = Boolean(player.isCurrentPlayer) && !player.isBankrupt;
+                  const isSelected = selectedPlayerId === player.id;
+                  const isHostPlayer = player.id === effectiveHostId;
+                  return (
+                    <button
+                      key={player.id}
+                      type="button"
+                      onClick={() =>
+                        setSelectedPlayerId((prev) => (prev === player.id ? null : player.id))
+                      }
+                      title={
+                        isSelected
+                          ? `Click to clear ${player.name}'s highlighted cards`
+                          : `Click to highlight ${player.name}'s cards on the board`
+                      }
+                      className={`flex items-center gap-1.5 lg:gap-[0.5vmin] rounded-xl lg:rounded-[0.85vmin] border px-2.5 py-1.5 lg:px-[0.95vmin] lg:py-[0.45vmin] text-left transition-all cursor-pointer active:scale-95 ${
+                        player.isBankrupt
+                          ? "opacity-35 grayscale"
+                          : isSelected
+                            ? "ring-2 ring-white/80 scale-[1.03]"
+                            : isPlaying
+                              ? "scale-[1.03]"
+                              : "hover:border-purple-400/50 hover:bg-white/[0.06]"
+                      }`}
+                      style={{
+                        borderColor: isPlaying
+                          ? `${player.color}ee`
+                          : isSelected
+                            ? "#ffffffcc"
+                            : "rgba(168,85,247,0.22)",
+                        backgroundColor: isPlaying
+                          ? `${player.color}2b`
+                          : isSelected
+                            ? `${player.color}20`
+                            : "rgba(255,255,255,0.03)",
+                        boxShadow: isPlaying
+                          ? `0 0 1.4vmin ${player.color}99, inset 0 0 0.6vmin ${player.color}33`
+                          : isSelected
+                            ? `0 0 1.2vmin ${player.color}66`
+                            : undefined,
+                      }}
+                    >
+                      <span
+                        className={`h-2.5 w-2.5 lg:h-[0.95vmin] lg:w-[0.95vmin] shrink-0 rounded-full ${isPlaying ? "animate-pulse" : ""}`}
+                        style={{
+                          backgroundColor: player.color,
+                          boxShadow: isPlaying ? `0 0 0.8vmin ${player.color}` : undefined,
+                        }}
+                      />
+                      {isHostPlayer && (
+                        <span className="rounded bg-amber-500/20 border border-amber-400/50 px-1 py-0.5 text-[9px] lg:text-[0.8vmin] font-black uppercase leading-none tracking-wider text-amber-300">
+                          HOST
+                        </span>
+                      )}
+                      <span
+                        className={`max-w-[90px] lg:max-w-[11vmin] truncate text-xs lg:text-[1.15vmin] font-black tracking-wide ${
+                          player.isBankrupt ? "line-through text-gray-500" : isPlaying ? "text-white" : "text-gray-200"
+                        }`}
+                      >
+                        {player.name || `Player ${player.id}`}
+                      </span>
+                      <span className="font-mono text-[11px] lg:text-[1.05vmin] font-bold text-emerald-400">
+                        ${player.money.toLocaleString()}
+                      </span>
+                    </button>
+                  );
+                })}
+                {selectedPlayerId !== null && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPlayerId(null)}
+                    className="rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-[10px] lg:text-[0.9vmin] font-bold uppercase tracking-wider text-gray-300 hover:bg-white/15 hover:text-white cursor-pointer"
+                  >
+                    ✕ Clear
+                  </button>
+                )}
+              </div>
+            );
+          })()}
+
+        <div
+          className="relative grid aspect-square w-[min(96vw,calc(100dvh-255px))] max-w-[96vmin] h-[min(96vw,calc(100dvh-255px))] max-h-[96vmin] lg:h-[88vmin] lg:w-[88vmin] shrink-0 rounded-2xl md:rounded-[2vmin] border-[0.3vmin] border-indigo-400/30 bg-[#0f0c16] p-[0.4vmin] shadow-[0_0_5vmin_rgba(139,92,246,0.15),inset_0_0_0_0.15vmin_rgba(255,255,255,0.06)]"
           style={{
             gridTemplateColumns: `${CORNER_FR}fr repeat(9, 1fr) ${CORNER_FR}fr`,
             gridTemplateRows: `${CORNER_FR}fr repeat(9, 1fr) ${CORNER_FR}fr`,
@@ -6815,6 +6924,7 @@ export default function GameBoard() {
             </div>
           );
         })()}
+        </div>
 
         {/* ================= RIGHT SIDEBAR - ALL PLAYERS & THEIR CARDS ================= */}
         <div className={`w-full max-w-[500px] lg:w-full lg:min-w-[36vmin] flex h-full max-h-full min-h-0 lg:h-[96vmin] lg:flex-1 flex-col self-center lg:self-start overflow-hidden lg:overflow-y-auto rounded-2xl lg:rounded-[1.4vmin] border border-white/10 bg-[#0f0c16]/95 p-3 lg:p-[1.3vmin] shadow-[0_0_2vmin_rgba(139,92,246,0.12)] ${mobileTab === "players" ? "flex" : "hidden lg:flex"}`}>
@@ -6906,6 +7016,7 @@ export default function GameBoard() {
             {players.map((player) => {
               const isSelected = selectedPlayerId === player.id;
               const isSelf = player.id === currentPlayer?.id;
+              const isHostPlayer = player.id === (hostPlayerId ?? (roomRole === "host" && myPlayerId !== null ? myPlayerId : players[0]?.id ?? 1));
               const isTarget = isVoteKickOpen && !player.isBankrupt && !isSelf;
 
               const voters = kickVotes[player.id] || [];
@@ -6979,6 +7090,11 @@ export default function GameBoard() {
                           className="flex items-center gap-1.5 md:gap-[0.6vmin]"
                           onClick={(e) => e.stopPropagation()}
                         >
+                          {isHostPlayer && (
+                            <span className="shrink-0 rounded bg-amber-500/20 border border-amber-400/50 px-1 py-0.5 text-[9px] md:text-[0.8vmin] font-black uppercase leading-none tracking-wider text-amber-300">
+                              HOST
+                            </span>
+                          )}
                           <input
                             type="text"
                             value={player.name}
@@ -6994,11 +7110,18 @@ export default function GameBoard() {
                           />
                         </div>
                       ) : (
-                        <span
-                          className={`text-sm md:text-[1.8vmin] font-black tracking-wide text-white drop-shadow-[0_0.2vmin_0.4vmin_rgba(0,0,0,0.9)] ${isVoteKickOpen && isSelf ? "text-gray-400" : ""}`}
-                        >
-                          {player.name || `Player ${player.id}`}
-                        </span>
+                        <div className="flex items-center gap-1.5 md:gap-[0.5vmin]">
+                          {isHostPlayer && (
+                            <span className="shrink-0 rounded bg-amber-500/20 border border-amber-400/50 px-1 py-0.5 text-[9px] md:text-[0.8vmin] font-black uppercase leading-none tracking-wider text-amber-300">
+                              HOST
+                            </span>
+                          )}
+                          <span
+                            className={`text-sm md:text-[1.8vmin] font-black tracking-wide text-white drop-shadow-[0_0.2vmin_0.4vmin_rgba(0,0,0,0.9)] ${isVoteKickOpen && isSelf ? "text-gray-400" : ""}`}
+                          >
+                            {player.name || `Player ${player.id}`}
+                          </span>
+                        </div>
                       )}
 
                       {player.isBankrupt ? (
