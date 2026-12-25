@@ -136,9 +136,14 @@ const observe = (socket, event) => {
   assert.equal((await sale(A, 'house:sold', 1)).houses, 1);
   assert.equal((await sale(A, 'house:sold', 26)).houses, 0);
 
+  // Selling tile 1 while tile 1 itself still has 1 house must be rejected (must sell all houses first)
+  assert.equal((await sale(A, 'property:sold', 1)).code, 'HAS_HOUSES');
+  // Sell the remaining house on tile 1 first (1 -> 0)
+  assert.equal((await sale(A, 'house:sold', 1)).houses, 0);
+
   before = money(await sync(A));
   const propertyId = actionId();
-  const expected = Math.floor(board.purchasePrice(1) / 2) + [1].reduce((sum, level) => sum + board.sellRefund(1, level), 0);
+  const expected = Math.floor(board.purchasePrice(1) / 2);
   const sold = await sale(A, 'property:sold', 1, { ...malicious, actionId: propertyId, ownerId: 2 });
   assert.deepEqual({ refund: sold.refund, money: sold.money, houses: sold.houses, ownerId: sold.ownerId },
     { refund: expected, money: before + expected, houses: 0, ownerId: null });

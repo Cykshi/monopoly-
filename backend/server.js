@@ -3927,18 +3927,15 @@ io.on('connection', (socket) => {
     if (tileObj && isPropertyTile(data.tileId) && board.groupHasBuildings(room.propertyHouses, tileObj.type, data.tileId)) {
       return reject(ack, 'GROUP_HAS_HOUSES', 'Sell all houses on other properties in this color group before selling this property.');
     }
-    const price = purchasePrice(data.tileId);
     const houses = room.propertyHouses[data.tileId] || 0;
-    if (price === null || !Number.isInteger(houses) || houses < 0 || houses > board.MAX_HOUSES ||
-        (!isPropertyTile(data.tileId) && houses !== 0)) {
+    if (houses > 0) {
+      return reject(ack, 'HAS_HOUSES', 'Sell all houses on this property before selling the card.');
+    }
+    const price = purchasePrice(data.tileId);
+    if (price === null || !Number.isInteger(houses) || houses !== 0) {
       return reject(ack, 'BAD_TILE', `Tile ${data.tileId} has invalid sale state.`);
     }
-    let refund = Math.floor(price / 2);
-    for (let level = houses; level > 0; level--) {
-      const levelRefund = sellRefund(data.tileId, level);
-      if (levelRefund === null) return reject(ack, 'BAD_TILE', `Tile ${data.tileId} has invalid houses.`);
-      refund += levelRefund;
-    }
+    const refund = Math.floor(price / 2);
     actor.money = (Number.isFinite(actor.money) ? actor.money : 0) + refund;
     delete room.propertyOwnership[data.tileId];
     delete room.propertyHouses[data.tileId];

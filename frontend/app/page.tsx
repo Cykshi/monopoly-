@@ -4745,16 +4745,36 @@ export default function GameBoard() {
       return;
     }
 
+    if (socketRef.current && roomId) {
+      socketRef.current.emit(
+        "house:upgraded",
+        { tileId, houses: currentHouses + 1, playerId: currentPlayer.id, actionId: newActionId() },
+        (res: { ok: boolean; houses?: number; cost?: number; money?: number; error?: string }) => {
+          if (!res?.ok) {
+            addLog(`⚠️ Upgrade refused: ${res?.error || "Cannot upgrade property."}`);
+            return;
+          }
+          const nextHouses = typeof res.houses === "number" ? res.houses : currentHouses + 1;
+          const paidCost = typeof res.cost === "number" ? res.cost : cost;
+          setPlayers((prev) =>
+            prev.map((p) =>
+              p.id === currentPlayer.id
+                ? { ...p, money: typeof res.money === "number" ? res.money : p.money - paidCost }
+                : p
+            )
+          );
+          setPropertyHouses((prev) => ({ ...prev, [tileId]: nextHouses }));
+          addLog(`${currentPlayer.name} built on ${tile.name} (-$${paidCost})`);
+        }
+      );
+      return;
+    }
+
     setPlayers((prev) =>
       prev.map((p) => (p.id === currentPlayer.id ? { ...p, money: p.money - cost } : p))
     );
     setPropertyHouses((prev) => ({ ...prev, [tileId]: currentHouses + 1 }));
     addLog(`${currentPlayer.name} built on ${tile.name} (-$${cost})`);
-    socketRef.current?.emit("house:upgraded", { tileId, houses: currentHouses + 1, playerId: currentPlayer.id, actionId: newActionId() }, (res: { ok: boolean; error?: string }) => {
-      if (res && res.ok === false) {
-        addLog(`⚠️ Upgrade refused: ${res.error || "Cannot upgrade property."}`);
-      }
-    });
   };
 
   // Requests only: the server calculates the refund and broadcasts the resulting
@@ -4762,6 +4782,14 @@ export default function GameBoard() {
   const sellPropertyEntirely = (tileId: number) => {
     if (!currentPlayer || propertyOwnership[tileId] !== currentPlayer.id) return;
     const tile = BOARD_TILES.find((t) => t.id === tileId);
+    if (tile && PROPERTY_TYPES.has(tile.type)) {
+      const groupTiles = BOARD_TILES.filter((t) => t.type === tile.type);
+      const anyHousesInGroup = groupTiles.some((t) => (propertyHouses[t.id] || 0) > 0);
+      if (anyHousesInGroup) {
+        addLog("Sell all houses in this color group before selling the property card.");
+        return;
+      }
+    }
     socketRef.current?.emit("property:sold", { tileId, playerId: currentPlayer.id, actionId: newActionId() },
       (res: { ok: boolean; refund?: number; error?: string }) => {
         if (!res?.ok) { addLog(res?.error || "Could not sell property."); return; }
@@ -6205,11 +6233,7 @@ export default function GameBoard() {
                         const mortgageVal = Math.floor(basePrice / 2);
                         const unmortgageCost = Math.round(mortgageVal * 1.1);
 
-                        const sellRefund = Math.floor(basePrice / 2) +
-                          (PROPERTY_TYPES.has(activeModal.type)
-                            ? (currentHouses === 5 ? Math.floor((activeModal.hotelCost ?? 200) / 2) : 0) +
-                              Math.min(currentHouses, 4) * Math.floor((activeModal.houseCost ?? 100) / 2)
-                            : 0);
+                        const sellRefund = Math.floor(basePrice / 2);
                         const maxedOut = currentHouses >= 5;
                         const upgradeCost = currentHouses === 4 ? activeModal.hotelCost ?? 200 : activeModal.houseCost ?? 100;
                         // Display estimate only; the server determines the actual refund.
@@ -6220,7 +6244,8 @@ export default function GameBoard() {
                         const groupTiles = BOARD_TILES.filter((t) => t.type === activeModal.type);
                         const hasMonopoly = groupTiles.every((t) => propertyOwnership[t.id] === actingModalPlayer?.id);
                         const hasUneven = groupTiles.some((t) => t.id !== activeModal.id && (propertyHouses[t.id] || 0) < currentHouses);
-                        const groupHasHouses = groupTiles.some((t) => (propertyHouses[t.id] || 0) > 0);
+                        const hasUnevenSell = groupTiles.some((t) => t.id !== activeModal.id && (propertyHouses[t.id] || 0) > currentHouses);
+                        const groupHasHouses = isUpgradable && groupTiles.some((t) => (propertyHouses[t.id] || 0) > 0);
                         const groupHasMortgage = groupTiles.some((t) => propertyMortgaged[t.id]);
                         const cantAffordUpgrade = (actingModalPlayer?.money ?? 0) < upgradeCost;
                         const cantAffordUnmortgage = (actingModalPlayer?.money ?? 0) < unmortgageCost;
@@ -6261,24 +6286,24 @@ export default function GameBoard() {
                                     disabled={isMortgaged || groupHasMortgage || maxedOut || !hasMonopoly || hasUneven || cantAffordUpgrade}
                                     className="flex items-center justify-center min-h-[44px] rounded-lg md:rounded-[0.9vmin] border border-green-500 bg-green-950/60 py-2.5 px-1.5 md:py-[1.2vmin] text-[11px] sm:text-xs md:text-[1.1vmin] font-black uppercase text-green-100 shadow-[inset_0_0_1.4vmin_rgba(34,197,94,0.55),0_0_0.8vmin_rgba(34,197,94,0.35)] transition-all duration-200 hover:scale-[1.03] hover:border-green-400 hover:bg-green-600/70 hover:text-white active:scale-95 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:scale-100 cursor-pointer"
                                   >
-                                    {isMortgaged ? "Mortgaged" : groupHasMortgage ? "Group Mortgaged" : maxedOut ? "Maxed" : !hasMonopoly ? "Need Monopoly" : hasUneven ? "Build Evenly" : cantAffordUpgrade ? "Can't Afford" : `Upgrade (-$${upgradeCost})`}
+                                    {isMortgaged ? "Mortgaged" : groupHasMortgage ? "Group Mortgaged" : maxedOut ? "Maxed" : !hasMonopoly ? "Need Full Color" : hasUneven ? "Build Evenly" : cantAffordUpgrade ? "Can't Afford" : `Upgrade (-$${upgradeCost})`}
                                   </button>
                                   <button
                                     onClick={() => downgradeHouse(activeModal.id)}
-                                    disabled={!canDegrade}
+                                    disabled={!canDegrade || hasUnevenSell}
                                     className="flex items-center justify-center min-h-[44px] rounded-lg md:rounded-[0.9vmin] border border-orange-500 bg-orange-950/60 py-2.5 px-1.5 md:py-[1.2vmin] text-[11px] sm:text-xs md:text-[1.1vmin] font-black uppercase text-orange-100 shadow-[inset_0_0_1.4vmin_rgba(249,115,22,0.55),0_0_0.8vmin_rgba(249,115,22,0.35)] transition-all duration-200 hover:scale-[1.03] hover:border-orange-400 hover:bg-orange-600/70 hover:text-white active:scale-95 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:scale-100 cursor-pointer"
                                   >
-                                    {canDegrade ? `Degrade (+$${degradeRefund})` : "None Built"}
+                                    {!canDegrade ? "None Built" : hasUnevenSell ? "Sell Evenly" : `Degrade (+$${degradeRefund})`}
                                   </button>
                                 </>
                               )}
                               {enableMortgage && (
                                 <button
                                   onClick={() => sellPropertyEntirely(activeModal.id)}
-                                  disabled={isMortgaged}
+                                  disabled={isMortgaged || groupHasHouses}
                                   className="flex items-center justify-center min-h-[44px] rounded-lg md:rounded-[0.9vmin] border border-red-500 bg-red-950/60 py-2.5 px-1.5 md:py-[1.2vmin] text-[11px] sm:text-xs md:text-[1.1vmin] font-black uppercase text-red-100 shadow-[inset_0_0_1.4vmin_rgba(239,68,68,0.55),0_0_0.8vmin_rgba(239,68,68,0.35)] transition-all duration-200 hover:scale-[1.03] hover:border-red-400 hover:bg-red-600/70 hover:text-white active:scale-95 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:scale-100 cursor-pointer"
                                 >
-                                  Sell (+${sellRefund})
+                                  {isMortgaged ? "Mortgaged" : groupHasHouses ? "Sell Houses 1st" : `Sell (+$${sellRefund})`}
                                 </button>
                               )}
                             </div>
