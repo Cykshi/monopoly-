@@ -60,6 +60,7 @@ const PORT = Number(process.env.TEST_PORT) || 3099;
 const OFFLINE_SUITES = [
   'test-movement-unit.js',
   'test-persistence.js',
+  'test-sound-system.js',
 ];
 
 const ONLINE_SUITES = [

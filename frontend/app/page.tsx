@@ -7,6 +7,13 @@ import DiceScene from "@/app/dice";
 import { computeRestoredState, type PlayerRestoreState, type RestoredRoomSettings } from "@/lib/restore-state";
 import { computeIsMyTurn, computeTurnControls } from "@/lib/turn-state";
 import {
+  installAudioUnlock,
+  playSfx,
+  setMusicActive,
+  setSoundSettings,
+  useSoundSettings,
+} from "@/lib/sound";
+import {
   computePropertyModalPermissions,
   resolveCardEventForClient,
   shouldRunLocalLanding,
@@ -630,6 +637,13 @@ export default function GameBoard() {
   const [showCardSelector, setShowCardSelector] = useState(false);
   const [selectedCardValue, setSelectedCardValue] = useState<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  // Sound settings (mute + separate SFX / music volume) live in lib/sound.ts and
+  // are persisted there; the page only subscribes to them.
+  const soundSettings = useSoundSettings();
+  const soundEnabled = !soundSettings.muted;
+  const toggleSound = () => {
+    setSoundSettings({ muted: !soundSettings.muted });
+  };
   const [activeModal, setActiveModal] = useState<Tile | null>(null);
   // Private card details shown ONLY to the drawing player (populated strictly
   // from server-targeted `card:details` for `myPlayerId`, never from `card:drawn`).
@@ -1692,6 +1706,7 @@ export default function GameBoard() {
       pendingRollRemoteRef.current = true;
       setDice([data.dice[0], data.dice[1]]);
       setRollTrigger((value) => value + 1);
+      playSfx("diceRoll");
       isRollingRef.current = true;
       setIsRolling(true);
     });
@@ -2314,6 +2329,159 @@ export default function GameBoard() {
       setLobbyBusy(false);
     });
 
+    // ===== SOUND EFFECTS: synchronised + de-duplicated =====
+    // Rule: the SERVER's events drive what other players hear, and the actor hears
+    // their own successful action through the emit ack (many broadcasts go to
+    // peers only). Every sound carries a logical `key`, so an event that reaches a
+    // client twice (ack + broadcast, replay after reconnect) plays exactly once.
+    type Evt = Record<string, unknown> | null | undefined;
+    const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+    const str = (v: unknown): string => (typeof v === "string" || typeof v === "number" ? String(v) : "");
+    const isMe = (id: unknown): boolean => num(id) !== null && num(id) === myPlayerIdRef.current;
+    const meKey = () => str(myPlayerIdRef.current);
+    const aucKey = (e: Evt) => {
+      const a = e?.auction as Evt;
+      return `${str(a?.id)}:${str(a?.currentBid)}`;
+    };
+
+    const releaseMine = () => playSfx("release", { key: `release:${meKey()}` });
+    const LOCAL_ACK_SFX: Record<string, (res: Evt, payload: Evt) => void> = {
+      "property:bought": (_r, p) => playSfx("buy", { key: `buy:${str(p?.tileId)}` }),
+      "house:upgraded": (_r, p) => playSfx("build", { key: `build:${str(p?.tileId)}:${str(p?.houses)}` }),
+      "trade:created": (_r, p) => playSfx("tradeOffer", { key: `trade:${str(p?.id)}`, soft: 0.8 }),
+      "trade:accepted": (_r, p) => playSfx("tradeDone", { key: `tradedone:${str((p?.trade as Evt)?.id)}` }),
+      "trade:rejected": (_r, p) => playSfx("tradeDecline", { key: `tradeno:${str(p?.tradeId)}` }),
+      "jail:pay-bail": releaseMine,
+      "jail:use-card": releaseMine,
+      "club:pay": (r) => {
+        if ((num(r?.fee) ?? 0) > 0) playSfx("pay", { key: `fee:${meKey()}:club` });
+      },
+      "tax:pay": () => playSfx("tax", { key: `fee:${meKey()}:tax` }),
+      "rest-house:resolve": (r) => {
+        if ((num(r?.payout) ?? 0) > 0) playSfx("receive", { key: `fee:${meKey()}:rest` });
+      },
+      "rent:paid": (r, p) => {
+        if (r?.alreadySettled) return;
+        playSfx("pay", { key: `rent:${str(p?.tileId)}:${str(p?.payerId)}` });
+      },
+      "auction:start": (_r, p) => playSfx("auctionStart", { key: `aucstart:${str((p?.auction as Evt)?.id)}` }),
+      "auction:bid": (_r, p) => playSfx("bid", { key: `bid:${aucKey(p)}` }),
+    };
+    LOCAL_ACK_SFX["tile:club"] = LOCAL_ACK_SFX["club:pay"];
+    LOCAL_ACK_SFX["tile:tax"] = LOCAL_ACK_SFX["tax:pay"];
+    LOCAL_ACK_SFX["rest-house:collect"] = LOCAL_ACK_SFX["rest-house:resolve"];
+    LOCAL_ACK_SFX["tile:rest-house"] = LOCAL_ACK_SFX["rest-house:resolve"];
+
+    // Wrap emit so a SUCCESSFUL ack plays the actor's sound. The caller's own ack
+    // still runs, untouched and unconditionally, so audio can never alter gameplay.
+    const rawEmit = newSocket.emit.bind(newSocket) as unknown as (...a: unknown[]) => unknown;
+    newSocket.emit = ((event: string, ...args: unknown[]) => {
+      const handler = LOCAL_ACK_SFX[event];
+      if (!handler) return rawEmit(event, ...args);
+      const last = args[args.length - 1];
+      const userAck = typeof last === "function" ? (last as (r: unknown) => void) : null;
+      const rest = userAck ? args.slice(0, -1) : args;
+      const payload = rest[0] as Evt;
+      return rawEmit(event, ...rest, (res: unknown) => {
+        try {
+          const r = res as Evt;
+          if (r && r.ok === true) handler(r, payload);
+        } catch {
+          // sound must never break an action
+        }
+        if (userAck) userAck(res);
+      });
+    }) as unknown as typeof newSocket.emit;
+
+    newSocket.on("property:bought", (d: Evt) =>
+      playSfx("buy", { key: `buy:${str(d?.tileId)}`, soft: isMe(d?.playerId) ? 1 : 0.7 })
+    );
+    newSocket.on("house:upgraded", (d: Evt) =>
+      playSfx("build", { key: `build:${str(d?.tileId)}:${str(d?.houses)}`, soft: 0.8 })
+    );
+    newSocket.on("house:sold", (d: Evt) => playSfx("sell", { key: `hsold:${str(d?.tileId)}:${str(d?.houses)}` }));
+    newSocket.on("property:sold", (d: Evt) => playSfx("sell", { key: `psold:${str(d?.tileId)}` }));
+    newSocket.on("property:mortgaged", (d: Evt) => playSfx("mortgage", { key: `mort:${str(d?.tileId)}` }));
+    newSocket.on("property:unmortgaged", (d: Evt) => playSfx("unmortgage", { key: `unmort:${str(d?.tileId)}` }));
+    newSocket.on("rent:paid", (d: Evt) => {
+      if (!d || d.alreadySettled) return;
+      const tile = str(d.tileId);
+      const payer = str(d.payerId);
+      if (isMe(d.ownerId)) playSfx("receive", { key: `rentin:${tile}:${payer}` });
+      else if (isMe(d.payerId)) playSfx("pay", { key: `rent:${tile}:${payer}` });
+      else playSfx("pay", { key: `rent:${tile}:${payer}`, soft: 0.5 });
+    });
+    newSocket.on("club:paid", (d: Evt) => {
+      if ((num(d?.fee) ?? 0) > 0) {
+        playSfx("pay", { key: `fee:${str(d?.playerId)}:club`, soft: isMe(d?.playerId) ? 1 : 0.5 });
+      }
+    });
+    newSocket.on("tax:paid", (d: Evt) =>
+      playSfx("tax", { key: `fee:${str(d?.playerId)}:tax`, soft: isMe(d?.playerId) ? 1 : 0.5 })
+    );
+    newSocket.on("rest-house:resolved", (d: Evt) => {
+      if ((num(d?.payout) ?? 0) > 0) {
+        playSfx("receive", { key: `fee:${str(d?.playerId)}:rest`, soft: isMe(d?.playerId) ? 1 : 0.5 });
+      }
+    });
+    // Cards: the draw sound plays for everyone; the good/bad outcome follows it.
+    const onCard = (d: Evt) => {
+      if (!d || d.ok === false) return;
+      const id = `${str(d.playerId)}:${str(d.actionId)}`;
+      const mine = isMe(d.playerId);
+      playSfx("cardDraw", { key: `card:${id}`, soft: mine ? 1 : 0.6 });
+      const delta = num(d.cardMoneyDelta) ?? 0;
+      if (delta !== 0) {
+        window.setTimeout(() => {
+          playSfx(delta > 0 ? "cardGood" : "cardBad", { key: `cardres:${id}`, soft: mine ? 1 : 0.5 });
+        }, 450);
+      }
+    };
+    newSocket.on("card:drawn", onCard);
+    newSocket.on("card:details", onCard);
+    newSocket.on("auction:start", (d: Evt) => playSfx("auctionStart", { key: `aucstart:${str((d?.auction as Evt)?.id)}` }));
+    newSocket.on("auction:bid", (d: Evt) => playSfx("bid", { key: `bid:${aucKey(d)}` }));
+    newSocket.on("auction:end", (d: Evt) => {
+      const aucId = str((d?.auction as Evt)?.id);
+      const winner = num(d?.winnerId);
+      if (winner === null) playSfx("notify", { key: `aucend:${aucId}` });
+      else playSfx("auctionWin", { key: `aucend:${aucId}`, soft: isMe(winner) ? 1 : 0.6 });
+    });
+    newSocket.on("trade:created", (d: Evt) =>
+      playSfx("tradeOffer", { key: `trade:${str(d?.id)}`, soft: isMe(d?.targetId) ? 1 : 0.5 })
+    );
+    newSocket.on("trade:accepted", (d: Evt) => playSfx("tradeDone", { key: `tradedone:${str((d?.trade as Evt)?.id)}` }));
+    newSocket.on("trade:rejected", (d: Evt) => playSfx("tradeDecline", { key: `tradeno:${str(d?.tradeId)}` }));
+    newSocket.on("jail:bail-paid", (d: Evt) => playSfx("release", { key: `release:${str(d?.playerId)}` }));
+    newSocket.on("jail:card-used", (d: Evt) => playSfx("release", { key: `release:${str(d?.playerId)}` }));
+    newSocket.on("player:bankrupt", (d: Evt) => playSfx("bankrupt", { key: `bankrupt:${str(d?.playerId)}` }));
+    newSocket.on("game:over", (d: Evt) => {
+      const winner = num(d?.winnerId);
+      playSfx(winner !== null && isMe(winner) ? "victory" : "gameOver", { key: "gameover" });
+    });
+    newSocket.on("game:started", () => playSfx("gameStart", { key: "gamestart" }));
+    newSocket.on("room:joined", (d: Evt) => {
+      lastSoundTurn = null;
+      playSfx("join", { key: `joined:${str(d?.roomId)}` });
+    });
+    newSocket.on("room:peer-joined", (d: Evt) => playSfx("join", { key: `peer:${str(d?.socketId)}:${str(d?.connectedCount)}`, soft: 0.5 }));
+    newSocket.on("room:left", () => {
+      lastSoundTurn = null;
+    });
+    newSocket.on("room:error", () => playSfx("error"));
+    newSocket.on("chat:message", (d: Evt) => {
+      if (!isMe(d?.senderId)) playSfx("chat");
+    });
+    // Turn changes: only when the active player actually CHANGES (an extra roll
+    // re-broadcasts the same player and must stay silent).
+    let lastSoundTurn: number | null = null;
+    newSocket.on("turn:changed", (d: Evt) => {
+      const id = num(d?.currentTurnPlayerId);
+      if (id === null || id === lastSoundTurn) return;
+      lastSoundTurn = id;
+      playSfx(isMe(id) ? "turnYou" : "turnOther");
+    });
+
     newSocket.on("connect", handleConnect);
     newSocket.on("disconnect", handleDisconnect);
     newSocket.on("connect_error", handleDisconnect);
@@ -2660,8 +2828,58 @@ export default function GameBoard() {
   // Closes the finished game cleanly for this player (host or guest), wipes
   // room/session/game state, and returns to the initial Create Room page.
   const handleNewGame = () => {
+    playSfx("newGame");
     handleLeaveRoom();
   };
+
+  // ===== SOUND: lifecycle hooks =====
+  // 1) Autoplay policy: audio is only enabled after the player's first interaction.
+  // 2) Every enabled button click gets a subtle UI click.
+  useEffect(() => {
+    const removeUnlock = installAudioUnlock();
+    const onClick = (e: MouseEvent) => {
+      const el = (e.target as HTMLElement | null)?.closest?.(
+        "button, [role='button'], a[href]"
+      ) as HTMLElement | null;
+      if (!el) return;
+      if ((el as HTMLButtonElement).disabled || el.getAttribute("aria-disabled") === "true") return;
+      if (el.dataset.noSound !== undefined) return;
+      playSfx("click");
+    };
+    document.addEventListener("click", onClick, true);
+    return () => {
+      removeUnlock();
+      document.removeEventListener("click", onClick, true);
+    };
+  }, []);
+
+  // Background music only while the player is actually in a room's game view.
+  useEffect(() => {
+    setMusicActive(Boolean(roomId) && hasEnteredGame);
+    return () => setMusicActive(false);
+  }, [roomId, hasEnteredGame]);
+
+  // Jail entry/exit sounds are derived from the authoritative player state, so
+  // EVERY client hears them regardless of how the player got there (3 doubles,
+  // Go To Jail tile, card, bail, doubles escape...). Restores/reconnects are muted.
+  const jailSoundArmedAtRef = useRef(0);
+  const prevJailRef = useRef<Record<number, boolean>>({});
+  useEffect(() => {
+    jailSoundArmedAtRef.current = Date.now() + 2500;
+    prevJailRef.current = {};
+  }, [roomId]);
+  useEffect(() => {
+    const prev = prevJailRef.current;
+    const next: Record<number, boolean> = {};
+    const armed = Date.now() > jailSoundArmedAtRef.current;
+    for (const p of players) {
+      next[p.id] = Boolean(p.inJail);
+      if (!armed || prev[p.id] === undefined) continue;
+      if (!prev[p.id] && p.inJail) playSfx("jail", { key: `jail:${p.id}` });
+      else if (prev[p.id] && !p.inJail) playSfx("release", { key: `release:${p.id}` });
+    }
+    prevJailRef.current = next;
+  }, [players]);
 
   const collectToRestHouse = (amount: number) => {
     if (!enableRestHousePot || amount <= 0) return;
@@ -2737,10 +2955,12 @@ export default function GameBoard() {
 
     let remaining = steps;
     let currentPos = player.position;
+    let stepIndex = 0;
 
     const step = () => {
       if (remaining <= 0) {
         activeTimerRef.current = null;
+        playSfx("land");
         if (isLocalActor) {
           isMovingRef.current = false;
           setIsMoving(false);
@@ -2834,6 +3054,7 @@ export default function GameBoard() {
       setPlayers((prev) =>
         prev.map((p) => (p.id === player.id ? { ...p, position: currentPos } : p))
       );
+      playSfx("step", { stepIndex: stepIndex++ });
       activeTimerRef.current = window.setTimeout(step, fastMode ? 130 : 260);
     };
 
@@ -3638,6 +3859,7 @@ export default function GameBoard() {
         // Animate the SERVER's dice.
         setDice([res.dice[0], res.dice[1]]);
         setRollTrigger((value) => value + 1);
+        playSfx("diceRoll");
       }
     );
   };
@@ -3700,6 +3922,7 @@ export default function GameBoard() {
   const handleDiceSettled = () => {
     if (!isRollingRef.current) return;
     isRollingRef.current = false;
+    playSfx("diceLand");
 
     const [first, second] = dice;
     const playerId = pendingRollPlayerIdRef.current ?? playersRef.current.find((p) => p.isCurrentPlayer)?.id;
@@ -5522,15 +5745,30 @@ export default function GameBoard() {
           >
             {/* Top Bar: Fullscreen (left), Independent Centered Timer (exact console center), Connection (right) */}
             <div className="relative flex w-full items-center justify-between px-0.5 sm:px-[0.4vmin]">
-              {/* Leftmost: Fullscreen button */}
-              <button
-                onClick={toggleFullscreen}
-                className="no-touch-target z-10 flex shrink-0 items-center justify-center gap-0.5 sm:gap-1 md:gap-[0.5vmin] rounded-full border border-white/20 bg-white/[0.08] h-5 w-5 sm:h-auto sm:w-auto p-0 sm:px-2 sm:py-1 md:px-[1.6vmin] md:py-[0.7vmin] text-[8px] sm:text-xs md:text-[1.35vmin] font-black text-white shadow-md transition-all hover:scale-[1.03] hover:border-white/40 hover:bg-white/[0.15] active:scale-95 cursor-pointer min-h-0"
-                title={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
-              >
-                <span className="text-[8px] sm:text-xs md:text-[1.4vmin]">{isFullscreen ? "⤢" : "⛶"}</span>
-                <span className="whitespace-nowrap tracking-wide hidden xs:inline">{isFullscreen ? "Exit" : "Fullscreen"}</span>
-              </button>
+              {/* Leftmost: Fullscreen + Sound toggle buttons */}
+              <div className="z-10 flex shrink-0 items-center gap-1 md:gap-[0.5vmin]">
+                <button
+                  onClick={toggleFullscreen}
+                  className="no-touch-target flex shrink-0 items-center justify-center gap-0.5 sm:gap-1 md:gap-[0.5vmin] rounded-full border border-white/20 bg-white/[0.08] h-5 w-5 sm:h-auto sm:w-auto p-0 sm:px-2 sm:py-1 md:px-[1.4vmin] md:py-[0.7vmin] text-[8px] sm:text-xs md:text-[1.35vmin] font-black text-white shadow-md transition-all hover:scale-[1.03] hover:border-white/40 hover:bg-white/[0.15] active:scale-95 cursor-pointer min-h-0"
+                  title={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
+                >
+                  <span className="text-[8px] sm:text-xs md:text-[1.4vmin]">{isFullscreen ? "⤢" : "⛶"}</span>
+                  <span className="whitespace-nowrap tracking-wide hidden xs:inline">{isFullscreen ? "Exit" : "Fullscreen"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleSound}
+                  className={`no-touch-target flex shrink-0 items-center justify-center rounded-full border h-5 w-5 sm:h-auto sm:w-auto p-0 sm:px-2 sm:py-1 md:px-[1.1vmin] md:py-[0.7vmin] text-[9px] sm:text-xs md:text-[1.35vmin] font-black shadow-md transition-all hover:scale-[1.03] active:scale-95 cursor-pointer min-h-0 ${
+                    soundEnabled
+                      ? "border-purple-400/40 bg-purple-500/15 text-white hover:border-purple-300/70"
+                      : "border-white/15 bg-white/[0.05] text-gray-500 hover:border-white/30"
+                  }`}
+                  title={soundEnabled ? "Mute sound effects" : "Enable sound effects"}
+                  aria-label={soundEnabled ? "Mute sound effects" : "Enable sound effects"}
+                >
+                  <span>{soundEnabled ? "🔊" : "🔇"}</span>
+                </button>
+              </div>
 
               {/* Center: Turn Timer - in an independent absolute layout container centered to the console */}
               <div
@@ -7397,6 +7635,55 @@ export default function GameBoard() {
               })()}
             </div>
           )}
+
+          {/* ================= SOUND SETTINGS (always available, before AND during a game) ================= */}
+          <div className="mt-2 md:mt-[1.4vmin] shrink-0 rounded-xl md:rounded-[1.4vmin] border border-purple-500/30 bg-[#120d1d] p-3 md:p-[1.4vmin] shadow-[0_0_1.6vmin_rgba(139,92,246,0.15)]">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 md:gap-[0.7vmin]">
+                <span className="text-base md:text-[1.7vmin]">{soundSettings.muted ? "🔇" : "🔊"}</span>
+                <span className="text-xs sm:text-sm md:text-[1.45vmin] font-black uppercase tracking-[0.16em] text-purple-100">
+                  Sound
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={toggleSound}
+                aria-pressed={soundSettings.muted}
+                className={`rounded-lg md:rounded-[0.6vmin] border px-2.5 py-1 md:px-[1vmin] md:py-[0.4vmin] text-[11px] md:text-[1.1vmin] font-black uppercase tracking-wider cursor-pointer transition active:scale-95 ${
+                  soundSettings.muted
+                    ? "border-red-400/50 bg-red-500/15 text-red-200"
+                    : "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+                }`}
+              >
+                {soundSettings.muted ? "Muted" : "On"}
+              </button>
+            </div>
+            {([
+              { id: "sfx", label: "Sound effects", value: soundSettings.sfxVolume, key: "sfxVolume" as const },
+              { id: "music", label: "Music", value: soundSettings.musicVolume, key: "musicVolume" as const },
+            ]).map((row) => (
+              <div key={row.id} className={`mt-2 md:mt-[0.9vmin] ${soundSettings.muted ? "opacity-40" : ""}`}>
+                <div className="flex items-center justify-between text-[11px] md:text-[1.1vmin] font-bold uppercase tracking-wider text-gray-300">
+                  <label htmlFor={`volume-${row.id}`}>{row.label}</label>
+                  <span className="font-mono text-purple-200">{Math.round(row.value * 100)}%</span>
+                </div>
+                <input
+                  id={`volume-${row.id}`}
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={Math.round(row.value * 100)}
+                  disabled={soundSettings.muted}
+                  onChange={(e) => setSoundSettings({ [row.key]: Number(e.target.value) / 100 })}
+                  onPointerUp={() => {
+                    if (row.id === "sfx") playSfx("bid");
+                  }}
+                  className="mt-1 h-1.5 w-full cursor-pointer accent-purple-400 disabled:cursor-not-allowed"
+                />
+              </div>
+            ))}
+          </div>
 
           {/* ================= SETTINGS PANEL (ONLY IN SIDEBAR BEFORE GAME START) ================= */}
           {!isGameStarted && (
