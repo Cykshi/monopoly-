@@ -2342,6 +2342,110 @@ io.on('connection', (socket) => {
     if (typeof ack === 'function') ack({ ok: true, state: result.state });
   });
 
+  // ---------- POST-GAME: RETURN ALL PLAYERS TO THE SAME ROOM LOBBY ----------
+  // Available to either host or guest once a game has finished (`isGameOver === true`).
+  // Preserves the room code, active player connections, and player identities
+  // (id, name, color, sessionToken, hostToken), while wiping all game-specific
+  // data (balances, properties, houses, mortgages, trades, cards, pot, turn state)
+  // so the group can configure settings and start another match together.
+  socket.on('room:return-to-lobby', (payload, ack) => {
+    const cb = typeof payload === 'function' ? payload : ack;
+    const { room, player, error } = lobbyPlayer();
+    if (error) { if (typeof cb === 'function') cb(error); return; }
+
+    if (!room.isGameOver) {
+      return reject(cb, 'GAME_NOT_OVER', 'You can only return to the lobby after the game has ended.');
+    }
+
+    // Drop any players who already chose "RETURN TO MAIN SCREEN" (their tokens were removed).
+    room.players = room.players.filter((p) => p.sessionToken && room.tokens.has(p.sessionToken));
+
+    // Reset all game-specific per-player state while keeping identity (id, name, color, token, hasEntered).
+    for (const p of room.players) {
+      p.money = board.STARTING_MONEY;
+      p.position = 0;
+      p.isBankrupt = false;
+      p.mood = 'happy';
+      p.inJail = false;
+      p.jailTurns = 0;
+      p.jailCards = 0;
+      p.hasSkillCard = true;
+      p.isResting = false;
+    }
+
+    // Ensure a valid host remains if the original host already left to the main screen.
+    if ((!room.hostToken || !room.tokens.has(room.hostToken)) && room.players.length > 0) {
+      const nextHost = room.players[0];
+      room.hostToken = nextHost.sessionToken;
+      let promotedSocketId = null;
+      for (const sid of room.sockets) {
+        if (socketToken.get(sid) === nextHost.sessionToken) {
+          promotedSocketId = sid;
+          break;
+        }
+      }
+      room.hostId = promotedSocketId;
+    }
+
+    // Wipe all game-specific room state while preserving roomId, settings, maxPlayers, and tokens.
+    room.clearTurnTimer();
+    room.clearAuctionTimer();
+    room.clearRoll();
+    room.isGameStarted = false;
+    room.startedAt = null;
+    room.isGameOver = false;
+    room.winnerId = null;
+    room.winnerReason = null;
+    room.propertyOwnership = {};
+    room.propertyHouses = {};
+    room.propertyMortgaged = {};
+    room.trades = [];
+    room.activeAuction = null;
+    room.pendingAction = null;
+    room.settledCardLanding = null;
+    room.kickVotes = {};
+    room.pot = 0;
+    room.restHousePot = 0;
+    room.consecutiveDoubles = 0;
+    room.hasExtraTurn = false;
+    room.hasRolledThisTurn = false;
+    room.startingPlayerId = null;
+    if (room.seenActions && typeof room.seenActions.clear === 'function') {
+      room.seenActions.clear();
+    }
+    if (Array.isArray(room.actionOrder)) {
+      room.actionOrder = [];
+    }
+    room.currentTurnPlayerId = getHostPlayerId(room) ?? (room.players[0] ? room.players[0].id : null);
+    room.syncTurnFlags();
+
+    persistRoom(room);
+
+    const state = serializeRoomState(room);
+    console.log(`🔁 Room ${room.roomId}: returned to lobby by Player ${player.id} (${room.players.length} players ready)`);
+
+    io.to(room.roomId).emit('room:returned-to-lobby', {
+      roomId: room.roomId,
+      triggeredBy: player.id,
+      state,
+    });
+    io.to(room.roomId).emit('room:players', {
+      players: publicPlayers(room),
+      hostPlayerId: getHostPlayerId(room),
+      isGameStarted: false,
+      isGameOver: false,
+      winnerId: null,
+      maxPlayers: room.maxPlayers ?? MAX_PLAYERS_DEFAULT,
+      settings: room.settings ?? { ...DEFAULT_ROOM_SETTINGS },
+      currentTurnPlayerId: room.currentTurnPlayerId,
+      turnDeadline: null,
+      consecutiveDoubles: 0,
+      hasExtraTurn: false,
+    });
+
+    if (typeof cb === 'function') cb({ ok: true, roomId: room.roomId, state });
+  });
+
   socket.on('player:set-color', (data, ack) => {
     const { room, player, error } = lobbyPlayer();
     if (error) { if (typeof ack === 'function') ack(error); return; }

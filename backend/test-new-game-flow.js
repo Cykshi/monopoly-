@@ -182,17 +182,113 @@ async function cleanup() {
     JSON.stringify(guestFreshRoom));
 
   // -------------------------------------------------------------------------
-  // 5. Frontend page.tsx wiring check
+  // 5. BACK TO SAME LOBBY (host & guest, state reset, refresh, restart)
   // -------------------------------------------------------------------------
-  console.log('\n--- 5. Frontend New Game button & cleanup wiring check ---');
+  console.log('\n--- 5. BACK TO SAME LOBBY flow (multiplayer, reset, refresh, restart) ---');
+  {
+    const H = track(await connect());
+    const G = track(await connect());
+    const c = await emitAck(H, 'room:create', { name: 'LobbyHost' });
+    const lobbyRoomId = c.roomId;
+    const hTok = c.token;
+    const j = await emitAck(G, 'room:join', { roomId: lobbyRoomId, name: 'LobbyGuest' });
+    const gTok = j.token;
+    await emitAck(H, 'player:identify', { roomId: lobbyRoomId, token: hTok, playerId: 1, name: 'LobbyHost' });
+    await emitAck(G, 'player:identify', { roomId: lobbyRoomId, token: gTok, playerId: 2, name: 'LobbyGuest' });
+    await emitAck(H, 'player:set-color', { color: '#E32636' });
+    await emitAck(G, 'player:set-color', { color: '#00A86B' });
+
+    await emitAck(H, 'game:start', { _testStartingPlayerId: 1 });
+
+    // Cannot return to lobby while game is still running
+    const earlyReturn = await emitAck(H, 'room:return-to-lobby', {});
+    check('room:return-to-lobby rejected while game is still active (GAME_NOT_OVER)',
+      earlyReturn?.ok === false && earlyReturn?.code === 'GAME_NOT_OVER',
+      JSON.stringify(earlyReturn));
+
+    // Mutate game state: Host moves to tile 1, buys Dhaka
+    await emitAck(H, 'player:rolled', { playerId: 1, _testForcedDice: [0, 1] });
+    await emitAck(H, 'player:moved', { playerId: 1, actionId: `lob-mv-${Date.now()}` });
+    await emitAck(H, 'property:bought', { playerId: 1, tileId: 1, actionId: `lob-buy-${Date.now()}` });
+
+    // Guest goes bankrupt -> game ends
+    const goP = waitFor(H, 'game:over');
+    await emitAck(G, 'player:bankrupt', { playerId: 2, actionId: `lob-bank-${Date.now()}` });
+    await goP;
+
+    // Guest clicks BACK TO SAME LOBBY -> BOTH host and guest receive room:returned-to-lobby
+    const hostReturnP = waitFor(H, 'room:returned-to-lobby');
+    const guestReturnP = waitFor(G, 'room:returned-to-lobby');
+    const returnAck = await emitAck(G, 'room:return-to-lobby', {});
+    const [hostRet, guestRet] = await Promise.all([hostReturnP, guestReturnP]);
+
+    check('guest triggering BACK TO SAME LOBBY succeeds and broadcasts to both host and guest',
+      returnAck?.ok === true && hostRet?.roomId === lobbyRoomId && guestRet?.roomId === lobbyRoomId,
+      JSON.stringify({ ok: returnAck?.ok, hostRoom: hostRet?.roomId, guestRoom: guestRet?.roomId }));
+
+    const st = returnAck.state;
+    const hPlayer = st.players.find((p) => p.id === 1);
+    const gPlayer = st.players.find((p) => p.id === 2);
+    check('room code, host role, and player identities (names + colors) preserved',
+      st.roomId === lobbyRoomId &&
+      st.hostPlayerId === 1 &&
+      hPlayer?.name === 'LobbyHost' && String(hPlayer?.color || '').toLowerCase() === '#e32636' &&
+      gPlayer?.name === 'LobbyGuest' && String(gPlayer?.color || '').toLowerCase() === '#00a86b',
+      JSON.stringify({ hostPlayerId: st.hostPlayerId, hPlayer, gPlayer }));
+
+    check('all game-specific data reset (balances, properties, bankruptcy, turn, cards, pot)',
+      st.isGameStarted === false &&
+      st.isGameOver === false &&
+      st.winnerId === null &&
+      hPlayer?.money === 1500 && gPlayer?.money === 1500 &&
+      hPlayer?.position === 0 && gPlayer?.position === 0 &&
+      hPlayer?.isBankrupt === false && gPlayer?.isBankrupt === false &&
+      hPlayer?.hasSkillCard === true && gPlayer?.hasSkillCard === true &&
+      Object.keys(st.propertyOwnership || {}).length === 0 &&
+      Object.keys(st.propertyHouses || {}).length === 0 &&
+      st.pot === 0 &&
+      st.consecutiveDoubles === 0 &&
+      st.hasExtraTurn === false);
+
+    // Refresh/reconnect after returning to lobby restores the clean lobby (not finished game)
+    const GRejoinSock = track(await connect());
+    const gRejoin = await emitAck(GRejoinSock, 'player:rejoin', { roomId: lobbyRoomId, token: gTok });
+    check('refresh/reconnect after BACK TO SAME LOBBY restores clean lobby state',
+      gRejoin?.ok === true &&
+      gRejoin?.playerState?.isGameStarted === false &&
+      gRejoin?.playerState?.isGameOver === false &&
+      gRejoin?.playerState?.me?.money === 1500 &&
+      gRejoin?.playerState?.me?.name === 'LobbyGuest',
+      JSON.stringify({ ok: gRejoin?.ok, started: gRejoin?.playerState?.isGameStarted, over: gRejoin?.playerState?.isGameOver }));
+
+    // Host can update settings and start a brand-new game in the SAME lobby
+    const setRes = await emitAck(H, 'room:update-settings', { settings: { fastMode: true } });
+    check('host can edit settings after returning to same lobby', !!(setRes && setRes.ok));
+    const restartRes = await emitAck(H, 'game:start', { _testStartingPlayerId: 2 });
+    check('host can start a new game in the same lobby cleanly',
+      !!(restartRes && restartRes.ok && restartRes.state?.isGameStarted === true && restartRes.state?.isGameOver === false && restartRes.state?.currentTurnPlayerId === 2),
+      JSON.stringify({ ok: restartRes?.ok, turn: restartRes?.state?.currentTurnPlayerId }));
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. Frontend page.tsx wiring check
+  // -------------------------------------------------------------------------
+  console.log('\n--- 6. Frontend Game Over two-button wiring check ---');
   const pageSrc = fs.readFileSync(path.join(__dirname, '../frontend/app/page.tsx'), 'utf8');
-  check('page.tsx New Game button calls handleNewGame (NOT window.location.reload)',
-    pageSrc.includes('onClick={handleNewGame}') && !pageSrc.includes('onClick={() => window.location.reload()}'));
+  check('page.tsx Game Over modal shows Back to Same Lobby (handleReturnToLobby) and Return to Main Screen (handleNewGame)',
+    pageSrc.includes('onClick={handleReturnToLobby}') &&
+    pageSrc.includes('Back to Same Lobby') &&
+    pageSrc.includes('onClick={handleNewGame}') &&
+    pageSrc.includes('Return to Main Screen') &&
+    !pageSrc.includes('onClick={() => window.location.reload()}'));
   check('page.tsx game:over clears session token and URL room parameter',
     pageSrc.includes('const finishedRoom = socketRoomRef.current;') &&
     pageSrc.includes('clearSessionToken(finishedRoom);'));
   check('page.tsx room:left guards against stale roomId clobbering a new room',
     pageSrc.includes('socketRoomRef.current && data?.roomId && socketRoomRef.current !== data.roomId'));
+  check('page.tsx handles room:returned-to-lobby and re-persists session token',
+    pageSrc.includes('newSocket.on("room:returned-to-lobby"') &&
+    pageSrc.includes('if (sessionTokenRef.current) saveSessionToken(activeRoom, sessionTokenRef.current);'));
 
   console.log(`\n${total - failed}/${total} checks passed\n`);
   await cleanup();

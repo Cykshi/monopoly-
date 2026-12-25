@@ -2468,6 +2468,82 @@ export default function GameBoard() {
     newSocket.on("room:left", () => {
       lastSoundTurn = null;
     });
+    newSocket.on("room:returned-to-lobby", (data: { roomId?: string; triggeredBy?: number; state?: PlayerRestoreState }) => {
+      if (!socketRoomRef.current) return;
+      const activeRoom = data?.roomId || socketRoomRef.current;
+      // Re-persist the room/token since game:over cleared them — refreshing in
+      // the returned lobby must restore this lobby cleanly.
+      if (sessionTokenRef.current) saveSessionToken(activeRoom, sessionTokenRef.current);
+      rememberLastRoom(activeRoom);
+      updateBrowserUrlWithRoom(activeRoom);
+
+      // Wipe all game-specific state while preserving roomId, player identities, and color.
+      if (moveTimeoutRef.current !== null) {
+        window.clearTimeout(moveTimeoutRef.current);
+        moveTimeoutRef.current = null;
+      }
+      if (remoteMoveTimeoutRef.current !== null) {
+        window.clearTimeout(remoteMoveTimeoutRef.current);
+        remoteMoveTimeoutRef.current = null;
+      }
+      processedCardActionsRef.current.clear();
+      pendingRollPlayerIdRef.current = null;
+      pendingRollRemoteRef.current = false;
+      lastSoundTurn = null;
+
+      setWinner(null);
+      isGameStartedRef.current = false;
+      setIsGameStarted(false);
+      setServerGameStarted(false);
+      setIsStartingGame(false);
+      isRollingRef.current = false;
+      isMovingRef.current = false;
+      setIsRolling(false);
+      setIsMoving(false);
+      setGamePhase("YOUR TURN");
+      setConsecutiveDoubles(0);
+      setHasExtraTurn(false);
+      setHasRolledThisTurn(false);
+      setHasSkillCard(true);
+      setPropertyOwnership({});
+      setPropertyHouses({});
+      setPropertyMortgaged({});
+      setTrades([]);
+      setActiveAuction(null);
+      setKickVotes({});
+      setRestHousePot(0);
+      setTurnDeadline(null);
+      setActiveModal(null);
+      setPrivateCardModal(null);
+      setShowPrivateCardPopup(false);
+      setSpecialModal(null);
+      setShowBankruptModal(false);
+      setBankruptCandidateId(null);
+      setShowCardSelector(false);
+      setSelectedCardValue(null);
+      setPendingMoveAck(false);
+      setPendingCardDraw(false);
+      setPendingRentDebt(null);
+      setSelectedPlayerId(null);
+
+      const s = data?.state;
+      if (s && Array.isArray(s.players)) {
+        const turnId = typeof s.currentTurnPlayerId === "number" ? s.currentTurnPlayerId : null;
+        setPlayers((prev) => {
+          const merged = mergeServerRoster(s.players as Player[], prev);
+          return turnId !== null ? merged.map((p) => ({ ...p, isCurrentPlayer: p.id === turnId })) : merged;
+        });
+      }
+      if (typeof (s as { hostPlayerId?: number | null })?.hostPlayerId === "number") {
+        const hId = (s as { hostPlayerId?: number | null }).hostPlayerId!;
+        setHostPlayerId(hId);
+        if (myPlayerIdRef.current !== null) {
+          setRoomRole(hId === myPlayerIdRef.current ? "host" : "guest");
+        }
+      }
+      setActionLog(["Returned to room lobby — ready to start a new game!"]);
+      playSfx("newGame", { key: `lobby:${activeRoom}` });
+    });
     newSocket.on("room:error", () => playSfx("error"));
     newSocket.on("chat:message", (d: Evt) => {
       if (!isMe(d?.senderId)) playSfx("chat");
@@ -2824,12 +2900,39 @@ export default function GameBoard() {
     setConnectionLabel(isConnectedRef.current ? "Connected • Choose a room" : "Offline");
   };
 
-  // Triggered by the "New Game" button on the Game Over overlay.
-  // Closes the finished game cleanly for this player (host or guest), wipes
-  // room/session/game state, and returns to the initial Create Room page.
+  // Triggered by "RETURN TO MAIN SCREEN" on the Game Over overlay.
+  // Leaves the finished room, wipes room/session/game state, and returns to Create Room.
   const handleNewGame = () => {
     playSfx("newGame");
     handleLeaveRoom();
+  };
+
+  // Triggered by "BACK TO SAME LOBBY" on the Game Over overlay.
+  // Returns all players in this room to the original room lobby with all game
+  // data reset while preserving the room code and player connections/identities.
+  const handleReturnToLobby = () => {
+    if (socketRef.current?.connected && roomId) {
+      socketRef.current.emit("room:return-to-lobby", {}, (res: { ok?: boolean; error?: string } | null) => {
+        if (res && res.ok === false) {
+          addLog(`⚠️ Could not return to lobby: ${res.error || "Unknown error."}`);
+        }
+      });
+      return;
+    }
+    // Offline fallback: reset local game state in-place.
+    setWinner(null);
+    isGameStartedRef.current = false;
+    setIsGameStarted(false);
+    setServerGameStarted(false);
+    setPropertyOwnership({});
+    setPropertyHouses({});
+    setPropertyMortgaged({});
+    setTrades([]);
+    setActiveAuction(null);
+    setRestHousePot(0);
+    setPlayers(INITIAL_PLAYERS);
+    setActionLog(["Returned to lobby — ready to start a new game!"]);
+    playSfx("newGame");
   };
 
   // ===== SOUND: lifecycle hooks =====
@@ -6464,13 +6567,22 @@ export default function GameBoard() {
                   {winner.id === 0 ? "No players remain in this room." : "Every other player has gone bankrupt."}
                 </p>
                 <div className="my-4 md:my-[2vmin] h-[1px] md:h-[0.1vmin] w-full bg-white/10" />
-                <button
-                  type="button"
-                  onClick={handleNewGame}
-                  className="w-full flex items-center justify-center min-h-[48px] rounded-xl md:rounded-[1vmin] border border-purple-400/60 bg-gradient-to-r from-violet-600 via-purple-600 to-fuchsia-600 px-4 py-3 md:px-[2vmin] md:py-[1.35vmin] text-sm md:text-[1.45vmin] font-black uppercase tracking-widest text-white shadow-[0_0_2.4vmin_rgba(168,85,247,0.75),0_0_6vmin_rgba(139,92,246,0.4)] transition-all hover:scale-[1.02] hover:from-violet-500 hover:via-purple-500 hover:to-fuchsia-500 hover:shadow-[0_0_3.2vmin_rgba(168,85,247,0.95),0_0_9vmin_rgba(139,92,246,0.55)] active:scale-95 cursor-pointer"
-                >
-                  New Game
-                </button>
+                <div className="flex flex-col gap-2.5 md:gap-[1.1vmin]">
+                  <button
+                    type="button"
+                    onClick={handleReturnToLobby}
+                    className="w-full flex items-center justify-center min-h-[48px] rounded-xl md:rounded-[1vmin] border border-purple-400/60 bg-gradient-to-r from-violet-600 via-purple-600 to-fuchsia-600 px-4 py-3 md:px-[2vmin] md:py-[1.35vmin] text-sm md:text-[1.4vmin] font-black uppercase tracking-widest text-white shadow-[0_0_2.4vmin_rgba(168,85,247,0.75),0_0_6vmin_rgba(139,92,246,0.4)] transition-all hover:scale-[1.02] hover:from-violet-500 hover:via-purple-500 hover:to-fuchsia-500 hover:shadow-[0_0_3.2vmin_rgba(168,85,247,0.95),0_0_9vmin_rgba(139,92,246,0.55)] active:scale-95 cursor-pointer"
+                  >
+                    Back to Same Lobby
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleNewGame}
+                    className="w-full flex items-center justify-center min-h-[46px] rounded-xl md:rounded-[1vmin] border border-purple-400/30 bg-[#181226] px-4 py-2.5 md:px-[2vmin] md:py-[1.2vmin] text-xs sm:text-sm md:text-[1.3vmin] font-black uppercase tracking-widest text-purple-200 transition-all hover:scale-[1.02] hover:border-purple-300/60 hover:bg-[#221936] hover:text-white active:scale-95 cursor-pointer"
+                  >
+                    Return to Main Screen
+                  </button>
+                </div>
               </div>
             </div>
           )}
