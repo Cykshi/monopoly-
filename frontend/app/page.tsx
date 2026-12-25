@@ -7638,54 +7638,56 @@ export default function GameBoard() {
             </div>
           )}
 
-          {/* ================= SOUND SETTINGS (always available, before AND during a game) ================= */}
-          <div className="mt-2 md:mt-[1.4vmin] shrink-0 rounded-xl md:rounded-[1.4vmin] border border-purple-500/30 bg-[#120d1d] p-3 md:p-[1.4vmin] shadow-[0_0_1.6vmin_rgba(139,92,246,0.15)]">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 md:gap-[0.7vmin]">
-                <span className="text-base md:text-[1.7vmin]">{soundSettings.muted ? "🔇" : "🔊"}</span>
-                <span className="text-xs sm:text-sm md:text-[1.45vmin] font-black uppercase tracking-[0.16em] text-purple-100">
-                  Sound
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={toggleSound}
-                aria-pressed={soundSettings.muted}
-                className={`rounded-lg md:rounded-[0.6vmin] border px-2.5 py-1 md:px-[1vmin] md:py-[0.4vmin] text-[11px] md:text-[1.1vmin] font-black uppercase tracking-wider cursor-pointer transition active:scale-95 ${
-                  soundSettings.muted
-                    ? "border-red-400/50 bg-red-500/15 text-red-200"
-                    : "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
-                }`}
-              >
-                {soundSettings.muted ? "Muted" : "On"}
-              </button>
-            </div>
-            {([
-              { id: "sfx", label: "Sound effects", value: soundSettings.sfxVolume, key: "sfxVolume" as const },
-              { id: "music", label: "Music", value: soundSettings.musicVolume, key: "musicVolume" as const },
-            ]).map((row) => (
-              <div key={row.id} className={`mt-2 md:mt-[0.9vmin] ${soundSettings.muted ? "opacity-40" : ""}`}>
-                <div className="flex items-center justify-between text-[11px] md:text-[1.1vmin] font-bold uppercase tracking-wider text-gray-300">
-                  <label htmlFor={`volume-${row.id}`}>{row.label}</label>
-                  <span className="font-mono text-purple-200">{Math.round(row.value * 100)}%</span>
+          {/* ================= SOUND SETTINGS (ONLY BEFORE GAME START) ================= */}
+          {!isGameStarted && (
+            <div className="mt-2 md:mt-[1.4vmin] shrink-0 rounded-xl md:rounded-[1.4vmin] border border-purple-500/30 bg-[#120d1d] p-3 md:p-[1.4vmin] shadow-[0_0_1.6vmin_rgba(139,92,246,0.15)]">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 md:gap-[0.7vmin]">
+                  <span className="text-base md:text-[1.7vmin]">{soundSettings.muted ? "🔇" : "🔊"}</span>
+                  <span className="text-xs sm:text-sm md:text-[1.45vmin] font-black uppercase tracking-[0.16em] text-purple-100">
+                    Sound
+                  </span>
                 </div>
-                <input
-                  id={`volume-${row.id}`}
-                  type="range"
-                  min={0}
-                  max={100}
-                  step={1}
-                  value={Math.round(row.value * 100)}
-                  disabled={soundSettings.muted}
-                  onChange={(e) => setSoundSettings({ [row.key]: Number(e.target.value) / 100 })}
-                  onPointerUp={() => {
-                    if (row.id === "sfx") playSfx("bid");
-                  }}
-                  className="mt-1 h-1.5 w-full cursor-pointer accent-purple-400 disabled:cursor-not-allowed"
-                />
+                <button
+                  type="button"
+                  onClick={toggleSound}
+                  aria-pressed={soundSettings.muted}
+                  className={`rounded-lg md:rounded-[0.6vmin] border px-2.5 py-1 md:px-[1vmin] md:py-[0.4vmin] text-[11px] md:text-[1.1vmin] font-black uppercase tracking-wider cursor-pointer transition active:scale-95 ${
+                    soundSettings.muted
+                      ? "border-red-400/50 bg-red-500/15 text-red-200"
+                      : "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+                  }`}
+                >
+                  {soundSettings.muted ? "Muted" : "On"}
+                </button>
               </div>
-            ))}
-          </div>
+              {([
+                { id: "sfx", label: "Sound effects", value: soundSettings.sfxVolume, key: "sfxVolume" as const },
+                { id: "music", label: "Music", value: soundSettings.musicVolume, key: "musicVolume" as const },
+              ]).map((row) => (
+                <div key={row.id} className={`mt-2 md:mt-[0.9vmin] ${soundSettings.muted ? "opacity-40" : ""}`}>
+                  <div className="flex items-center justify-between text-[11px] md:text-[1.1vmin] font-bold uppercase tracking-wider text-gray-300">
+                    <label htmlFor={`volume-${row.id}`}>{row.label}</label>
+                    <span className="font-mono text-purple-200">{Math.round(row.value * 100)}%</span>
+                  </div>
+                  <input
+                    id={`volume-${row.id}`}
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={Math.round(row.value * 100)}
+                    disabled={soundSettings.muted}
+                    onChange={(e) => setSoundSettings({ [row.key]: Number(e.target.value) / 100 })}
+                    onPointerUp={() => {
+                      if (row.id === "sfx") playSfx("bid");
+                    }}
+                    className="mt-1 h-1.5 w-full cursor-pointer accent-purple-400 disabled:cursor-not-allowed"
+                  />
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* ================= SETTINGS PANEL (ONLY IN SIDEBAR BEFORE GAME START) ================= */}
           {!isGameStarted && (
