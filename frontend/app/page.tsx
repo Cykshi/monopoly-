@@ -7239,18 +7239,18 @@ export default function GameBoard() {
             </div>
           )}
 
-          <div className="mb-2 md:mb-[0.8vmin] flex shrink-0 items-center justify-between px-1 md:px-[0.3vmin]">
-            <h2 className="text-xs md:text-[1.4vmin] font-black uppercase tracking-widest text-white">
-              Players
-            </h2>
-            {isVoteKickOpen && (
-              <span className="rounded-full border border-purple-500/40 bg-purple-500/20 px-2 py-0.5 md:px-[0.6vmin] md:py-[0.15vmin] text-[10px] md:text-[0.85vmin] font-bold text-purple-300 animate-pulse">
-                Vote Kick Mode
-              </span>
-            )}
-          </div>
+          {isVoteKickOpen && (
+            <>
+              <div className="mb-2 md:mb-[0.8vmin] flex shrink-0 items-center justify-between px-1 md:px-[0.3vmin]">
+                <h2 className="text-xs md:text-[1.4vmin] font-black uppercase tracking-widest text-white">
+                  Players
+                </h2>
+                <span className="rounded-full border border-purple-500/40 bg-purple-500/20 px-2 py-0.5 md:px-[0.6vmin] md:py-[0.15vmin] text-[10px] md:text-[0.85vmin] font-bold text-purple-300 animate-pulse">
+                  Vote Kick Mode
+                </span>
+              </div>
 
-          <div className="flex shrink-0 flex-col gap-2 md:gap-[0.7vmin]">
+              <div className="flex shrink-0 flex-col gap-2 md:gap-[0.7vmin]">
             {players.map((player) => {
               const isSelected = selectedPlayerId === player.id;
               const isSelf = player.id === currentPlayer?.id;
@@ -7443,7 +7443,9 @@ export default function GameBoard() {
                 </div>
               );
             })}
-          </div>
+              </div>
+            </>
+          )}
 
           {selectedPlayerId &&
             (() => {
